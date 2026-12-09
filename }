@@ -1,0 +1,17 @@
+
+### Properties
+
+- `TokensPerMinute`: The number of tokens added to each bucket per minute. This determines the average request rate.
+- `Enabled`: A boolean flag to enable or disable the rate limiting middleware.
+
+### Default Options
+
+- `Default()`: Returns a `RateLimitOptions` instance with `TokensPerMinute` set to 60 and `Enabled` set to `true`.
+- `Disabled()`: Returns a `RateLimitOptions` instance with `Enabled` set to `false`.
+
+## Usage
+
+### Adding the Middleware to the Pipeline
+
+To use the `RateLimitingMiddleware`, add it to the ASP.NET Core middleware pipeline using the `UseRateLimiting` extension method:
+

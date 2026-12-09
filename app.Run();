@@ -1,0 +1,14 @@
+
+## Logging
+
+The `RateLimitingMiddleware` logs the following information:
+
+- Initialization of the middleware with the configured `TokensPerMinute`.
+- Processing of rate limit checks for each client IP.
+- Warnings when the rate limit is exceeded for a client IP.
+- Cleanup of expired rate limit buckets.
+
+## Error Responses
+
+When the rate limit is exceeded, the middleware returns a 429 Too Many Requests response with a Retry-After header set to 60 seconds. The response body contains a JSON object with an error message:
+

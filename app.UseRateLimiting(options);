@@ -1,0 +1,12 @@
+
+### Monitoring and Debugging
+
+The `RateLimitingMiddleware` provides methods for monitoring and debugging:
+
+- `GetRateLimitOptions()`: Returns the current rate limit options used by the middleware.
+- `GetBucketState()`: Returns a dictionary mapping client IPs to their token bucket states.
+
+### Example
+
+Here's an example of how to use the `RateLimitingMiddleware` in an ASP.NET Core application:
+
