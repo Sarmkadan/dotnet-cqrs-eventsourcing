@@ -833,96 +833,19 @@ public class Program
 
 `AccountRepository` is the repository implementation for `Account` aggregates using the event sourcing pattern. It provides CRUD operations that work with the event store to persist and retrieve aggregate state by replaying domain events, ensuring consistency with the CQRS pattern.
 
-The repository maintains an in-memory cache of loaded accounts for performance optimization and handles event serialization/deserialization between domain events and the event store format.
+The repository intentionally does **not** cache aggregate instances. Each `GetByIdAsync` call rehydrates the aggregate from its event stream to avoid serving stale state when concurrent writers append events. It supports optional event upcasting via `EventUpcastingPipeline` to handle schema evolution of stored events.
 
 **Public members:**
-- `GetByIdAsync(string, CancellationToken)` - Retrieves an account by ID by replaying its event stream
-- `SaveAsync(Account, CancellationToken)` - Persists uncommitted events to the event store
-- `DeleteAsync(string, CancellationToken)` - Removes account from cache (events remain in event store)
-- `GetAllAsync(CancellationToken)` - Retrieves all accounts by querying the event store for aggregate IDs
+- `GetByIdAsync(string, CancellationToken)` - Retrieves an account by ID by replaying its event stream from the event store
+- `SaveAsync(Account, CancellationToken)` - Persists uncommitted events to the event store and clears them on success
+- `DeleteAsync(string, CancellationToken)` - Reports a deletion request; event streams are never removed in event sourcing, so this always succeeds without modifying stored events
+- `GetAllAsync(CancellationToken)` - Retrieves all accounts by querying the event store for distinct aggregate IDs and rehydrating each
 - `ExistsAsync(string, CancellationToken)` - Checks if an account exists by attempting to retrieve it
 
+**Constructor:**
+- `AccountRepository(IEventRepository eventRepository, EventUpcastingPipeline? upcastingPipeline = null)` - The upcasting pipeline is optional; when provided, stored event payloads are upgraded to the current schema version before rehydration.
+
 Example usage:
-
-```csharp
-using System;
-using System.Net.Http;
-using System.Net.Http.Json;
-using System.Threading.Tasks;
-using DotNetCqrsEventSourcing.Presentation.Controllers;
-
-public class AccountsControllerExample
-{
-    private readonly HttpClient _httpClient;
-
-    public AccountsControllerExample(HttpClient httpClient)
-    {
-        _httpClient = httpClient;
-    }
-
-    public async Task DemonstrateAccountOperationsAsync()
-    {
-        // Create a new account
-        var createRequest = new CreateAccountRequest(
-            OwnerName: "John Doe",
-            InitialBalance: 1000.00m,
-            Currency: "USD"
-        );
-
-        var createResponse = await _httpClient.PostAsJsonAsync("/api/accounts", createRequest);
-        createResponse.EnsureSuccessStatusCode();
-        var createResult = await createResponse.Content.ReadFromJsonAsync<dynamic>();
-        var accountId = createResult.accountId;
-        Console.WriteLine($"Account created: {accountId}");
-
-        // Deposit funds
-        var depositRequest = new TransactionRequest(Amount: 500.00m);
-        var depositResponse = await _httpClient.PostAsJsonAsync(
-            $"/api/accounts/{accountId}/deposit", 
-            depositRequest
-        );
-        depositResponse.EnsureSuccessStatusCode();
-        Console.WriteLine("Deposit successful");
-
-        // Withdraw funds
-        var withdrawRequest = new TransactionRequest(Amount: 200.00m);
-        var withdrawResponse = await _httpClient.PostAsJsonAsync(
-            $"/api/accounts/{accountId}/withdraw", 
-            withdrawRequest
-        );
-        withdrawResponse.EnsureSuccessStatusCode();
-        Console.WriteLine("Withdrawal successful");
-
-        // Get account details
-        var getResponse = await _httpClient.GetAsync($"/api/accounts/{accountId}");
-        getResponse.EnsureSuccessStatusCode();
-        var accountData = await getResponse.Content.ReadFromJsonAsync<dynamic>();
-        Console.WriteLine($"Account balance: {accountData.data.Balance}");
-
-        // Get account events (audit trail)
-        var eventsResponse = await _httpClient.GetAsync($"/api/accounts/{accountId}/events");
-        eventsResponse.EnsureSuccessStatusCode();
-        var eventsData = await eventsResponse.Content.ReadFromJsonAsync<dynamic>();
-        Console.WriteLine($"Total events: {eventsData.eventCount}");
-    }
-}
-
-public class Program
-{
-    public static async Task Main(string[] args)
-    {
-        // In a real application, use HttpClient with base address
-        var httpClient = new HttpClient
-        {
-            BaseAddress = new Uri("https://localhost:5001")
-        };
-
-        var example = new AccountsControllerExample(httpClient);
-        await example.DemonstrateAccountOperationsAsync();
-    }
-}
-
-```
 
 ```csharp
 using System;
@@ -936,7 +859,6 @@ using Microsoft.Extensions.Logging;
 public class AccountRepositoryExample
 {
     private readonly AccountRepository _repository;
-    private readonly ILoggerFactory _loggerFactory;
 
     public AccountRepositoryExample(AccountRepository repository)
     {
@@ -956,7 +878,7 @@ public class AccountRepositoryExample
             Console.WriteLine("Account saved successfully");
         }
 
-        // Retrieve the account by ID
+        // Retrieve the account by ID (rehydrates from event stream)
         var getResult = await _repository.GetByIdAsync("ACC-2024-001");
         if (getResult.IsSuccess)
         {
@@ -985,7 +907,7 @@ public class AccountRepositoryExample
         account.Withdraw(200.00m, "Rent payment");
         await _repository.SaveAsync(account);
 
-        // Verify updated balance
+        // Verify updated balance (fresh rehydration from event stream)
         var updatedAccount = (await _repository.GetByIdAsync("ACC-2024-001")).Data!;
         Console.WriteLine($"Updated balance: {updatedAccount.Balance.CurrentAmount}");
 
