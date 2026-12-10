@@ -6,6 +6,7 @@
 
 using System.Text.Json;
 using DotNetCqrsEventSourcing.Domain.Events;
+using Microsoft.Extensions.Logging;
 using DotNetCqrsEventSourcing.Infrastructure.Utilities;
 
 namespace DotNetCqrsEventSourcing.Infrastructure.Integration;
@@ -216,7 +217,7 @@ public class WebhookDispatcher : IWebhookDispatcher
                 content.Headers.Add("X-Webhook-Signature", signature);
                 content.Headers.Add("X-Idempotency-Key", idempotencyKey);
 
-                var response = await _httpClient.PostAsync(registration.WebhookUrl, content, cancellationToken);
+                using var response = await _httpClient.PostAsync(registration.WebhookUrl, content, cancellationToken);
 
                 if (response.IsSuccessStatusCode)
                 {
@@ -228,7 +229,7 @@ public class WebhookDispatcher : IWebhookDispatcher
                     return;
                 }
 
-                if (!response.StatusCode.ToString().StartsWith("5") && (int)response.StatusCode != 429)
+                if ((int)response.StatusCode < 500 && (int)response.StatusCode != 429)
                 {
                     // Don't retry on client errors (except 429 rate limit)
                     _logger.LogWarning(

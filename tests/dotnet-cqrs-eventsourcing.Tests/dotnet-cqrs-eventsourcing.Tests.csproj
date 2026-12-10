@@ -26,4 +26,9 @@
     <ProjectReference Include="../../dotnet-cqrs-eventsourcing.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <!-- WebhookDispatcher is excluded from the main build (Compile Remove); compile it here so it can be tested. -->
+    <Compile Include="../../Infrastructure/Integration/WebhookDispatcher.cs" Link="Infrastructure/Integration/WebhookDispatcher.cs" />
+  </ItemGroup>
+
 </Project>
