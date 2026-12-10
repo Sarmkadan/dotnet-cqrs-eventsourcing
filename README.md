@@ -703,6 +703,116 @@ public class Program
 }
 ```
 
+## SnapshotWorker
+
+`SnapshotWorker` is a background worker that periodically creates snapshots of aggregate states to optimize event replay performance. In event sourcing, reconstructing an aggregate with a long event history requires replaying all events from the beginning, which becomes expensive as the event count grows. Snapshots capture the complete aggregate state at a specific version, allowing reconstruction to start from the latest snapshot and replay only recent events.
+
+The worker runs on a configurable schedule (default: every 5 minutes) and processes only aggregates that have accumulated enough events since their last snapshot to exceed the threshold (default: 100 events). It implements `IHostedService` for automatic lifecycle management and `IHealthContributor` for health monitoring integration.
+
+**Key features:**
+- **Periodic execution**: Runs on a fixed interval (default 5 minutes, configurable via constructor)
+- **Threshold-based processing**: Only creates snapshots when events since last snapshot exceed the threshold (default 100)
+- **Aggregate discovery**: Finds aggregates by querying for `AccountCreatedEvent` instances and extracting distinct aggregate IDs
+- **Version tracking**: Compares current aggregate version with last snapshot version to determine if a new snapshot is needed
+- **Manual trigger**: Exposes `CreateSnapshotAsync(string aggregateId)` for on-demand snapshot creation
+- **Health reporting**: Reports liveness via `IHealthContributor`; unhealthy if loop is not running or no heartbeat for 3 intervals, degraded if last cycle failed
+
+**Constructor parameters:**
+- `IEventStore eventStore` - Event store for retrieving events and aggregate versions
+- `ISnapshotService snapshotService` - Service for creating and managing snapshots
+- `ILogger<SnapshotWorker> logger` - Logger for diagnostics
+- `TimeSpan? snapshotInterval = null` - Interval between processing cycles (default: 5 minutes)
+- `int eventsThresholdForSnapshot = 100` - Minimum events since last snapshot to trigger creation
+
+**Scheduling behavior:**
+1. On startup, logs the configured interval and begins the processing loop
+2. Each cycle:
+   - Records a heartbeat for health monitoring
+   - Queries `AccountCreatedEvent` to discover all aggregate IDs
+   - For each aggregate:
+     - Checks if a snapshot already exists
+     - Gets current aggregate version from event store
+     - Gets last snapshot version (if any)
+     - Calculates events since last snapshot
+     - If events since snapshot ≥ threshold, creates a new snapshot via `CreateSnapshotAsync`
+   - Waits for the configured interval before the next cycle
+3. On cancellation (application shutdown), stops gracefully and logs shutdown
+
+**Health monitoring:**
+The worker reports a `snapshot-worker` component with the following states:
+- **Healthy**: Loop is running and heartbeat is recent (within 3 intervals)
+- **Degraded**: Last processing cycle failed at the store level (consecutive errors > 0)
+- **Unhealthy**: Loop is not running or no heartbeat for 3 intervals (15 minutes with default settings)
+
+Example usage:
+
+```csharp
+using System;
+using System.Threading.Tasks;
+using DotNetCqrsEventSourcing.Application.Services;
+using DotNetCqrsEventSourcing.Infrastructure.Workers;
+using DotNetCqrsEventSourcing.Data.Repositories;
+using DotNetCqrsEventSourcing.Domain.AggregateRoots;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+
+public class SnapshotWorkerExample
+{
+    private readonly ISnapshotWorker _snapshotWorker;
+
+    public SnapshotWorkerExample(ISnapshotWorker snapshotWorker)
+    {
+        _snapshotWorker = snapshotWorker;
+    }
+
+    public async Task TriggerManualSnapshotAsync(string aggregateId)
+    {
+        // Manually trigger snapshot creation for a specific aggregate
+        await _snapshotWorker.CreateSnapshotAsync(aggregateId);
+        Console.WriteLine($"Manual snapshot triggered for {aggregateId}");
+    }
+}
+
+public class Program
+{
+    public static async Task Main(string[] args)
+    {
+        // Setup dependency injection
+        var services = new ServiceCollection();
+        services.AddLogging(configure => configure.AddConsole());
+
+        // Create in-memory event repository for demonstration
+        services.AddSingleton<IEventRepository>(provider =>
+        {
+            var logger = provider.GetRequiredService<ILogger<InMemoryEventRepository>>();
+            return new InMemoryEventRepository(logger);
+        });
+
+        services.AddSingleton<EventStore>();
+        services.AddSingleton<SnapshotService>();
+        services.AddSingleton<ISnapshotWorker>(provider =>
+        {
+            var eventStore = provider.GetRequiredService<IEventStore>();
+            var snapshotService = provider.GetRequiredService<SnapshotService>();
+            var logger = provider.GetRequiredService<ILogger<SnapshotWorker>>();
+            // Custom interval: every 2 minutes, threshold: 50 events
+            return new SnapshotWorker(eventStore, snapshotService, logger, TimeSpan.FromMinutes(2), 50);
+        });
+
+        var serviceProvider = services.BuildServiceProvider();
+        var snapshotWorker = serviceProvider.GetRequiredService<ISnapshotWorker>();
+
+        // The worker runs automatically as a hosted service
+        // You can also manually trigger snapshots:
+        var example = new SnapshotWorkerExample(snapshotWorker);
+        await example.TriggerManualSnapshotAsync("account-123");
+
+        // Keep running to let the worker process cycles
+        await Task.Delay(TimeSpan.FromMinutes(10));
+    }
+}
+```
+
 ## ProjectionService
 
 `ProjectionService` is the core service responsible for building and maintaining read models from domain events in the CQRS + Event Sourcing framework. It provides functionality to update projections incrementally as new events are published, rebuild individual projections from historical events, and rebuild all projections from scratch. The service maintains an in-memory cache of projections that can be queried and supports thread-safe operations through internal locking.
