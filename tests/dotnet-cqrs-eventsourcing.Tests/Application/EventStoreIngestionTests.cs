@@ -133,6 +133,48 @@ public sealed class EventStoreIngestionTests
             .WithParameterName("maxEventPayloadBytes");
     }
 
+    /// <summary>
+    /// Verifies that reading from version 3 returns only the events after version 3 (exclusive bound), so a snapshot
+    /// taken at version 3 is not re-applied together with event 3.
+    /// </summary>
+    [Fact]
+    public async Task GetEventStreamFromVersionAsync_FromVersion3_ReturnsVersions4And5()
+    {
+        // Arrange
+        var eventStore = new EventStore(_eventRepository, NullLogger<EventStore>.Instance, _registry);
+        for (var version = 1; version <= 5; version++)
+        {
+            var deposit = new MoneyDepositedEvent(AggregateId, 10m, $"ref-{version}", version);
+            (await eventStore.AppendEventAsync(deposit)).IsSuccess.Should().BeTrue();
+        }
+
+        // Act
+        var result = await eventStore.GetEventStreamFromVersionAsync(AggregateId, 3);
+
+        // Assert
+        result.IsSuccess.Should().BeTrue();
+        result.Data!.Select(e => e.AggregateVersion).Should().Equal(4L, 5L);
+    }
+
+    /// <summary>
+    /// Verifies that version 0 is rejected as the first event of a stream and version 1 (the first version Account emits) is accepted.
+    /// </summary>
+    [Fact]
+    public async Task AppendEventAsync_VersionZeroOnEmptyStream_IsRejectedAndVersionOneIsAccepted()
+    {
+        // Arrange
+        var eventStore = new EventStore(_eventRepository, NullLogger<EventStore>.Instance, _registry);
+
+        // Act
+        var zero = await eventStore.AppendEventAsync(new MoneyDepositedEvent(AggregateId, 10m, "ref-0", 0));
+        var one = await eventStore.AppendEventAsync(new MoneyDepositedEvent(AggregateId, 10m, "ref-1", 1));
+
+        // Assert
+        zero.IsSuccess.Should().BeFalse();
+        zero.ErrorCode.Should().Be("CONCURRENCY_CONFLICT");
+        one.IsSuccess.Should().BeTrue();
+    }
+
     private async Task SaveEnvelopeAsync(string eventType, string eventData)
     {
         var envelope = new EventEnvelope

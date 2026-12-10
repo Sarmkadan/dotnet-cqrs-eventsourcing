@@ -63,7 +63,8 @@ public class InMemoryEventRepository : IEventRepository
 
                 foreach (var aggregateId in aggregateIds)
                 {
-                    currentVersions.TryAdd(aggregateId, -1);
+                    // Account emits versions starting at 1 (Version 0 means no events), so 0 is the empty-stream baseline.
+                    currentVersions.TryAdd(aggregateId, 0);
                 }
 
                 foreach (var envelope in envelopes)

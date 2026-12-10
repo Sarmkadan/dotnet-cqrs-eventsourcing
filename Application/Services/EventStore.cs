@@ -196,7 +196,10 @@ public class EventStore : IEventStore
                     .WithError(nameof(fromVersion), "From version must be greater than zero");
             }
 
-            var result = await _eventRepository.GetEventsByAggregateIdAndVersionAsync(aggregateId, fromVersion, cancellationToken);
+            // fromVersion is exclusive here, while the repository bound is inclusive, so shift by one.
+            // checked() turns a long.MaxValue input into an error instead of wrapping to a negative bound.
+            var inclusiveFromVersion = checked(fromVersion + 1);
+            var result = await _eventRepository.GetEventsByAggregateIdAndVersionAsync(aggregateId, inclusiveFromVersion, cancellationToken);
             if (!result.IsSuccess)
             {
                 return Result<List<DomainEvent>>.Failure(result.ErrorCode!, result.ErrorMessage!);
