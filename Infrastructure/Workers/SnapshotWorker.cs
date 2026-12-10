@@ -7,6 +7,8 @@
 using DotNetCqrsEventSourcing.Application.Services;
 using DotNetCqrsEventSourcing.Domain.AggregateRoots;
 using DotNetCqrsEventSourcing.Infrastructure.Health;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 
 namespace DotNetCqrsEventSourcing.Infrastructure.Workers;
 
@@ -30,7 +32,7 @@ public class SnapshotWorker : BackgroundService, ISnapshotWorker
     private const int DefaultSnapshotIntervalMinutes = 5;
     private const int DefaultEventsThresholdForSnapshot = 100;
 
-    private readonly IEventStore _eventStore;
+    private readonly Application.Services.IEventStore _eventStore;
     private readonly ISnapshotService _snapshotService;
     private readonly ILogger<SnapshotWorker> _logger;
     private readonly TimeSpan _snapshotInterval;
@@ -43,7 +45,7 @@ public class SnapshotWorker : BackgroundService, ISnapshotWorker
     private const string HealthComponentName = "snapshot-worker";
 
     public SnapshotWorker(
-        IEventStore eventStore,
+        Application.Services.IEventStore eventStore,
         ISnapshotService snapshotService,
         ILogger<SnapshotWorker> logger,
         TimeSpan? snapshotInterval = null,
@@ -171,6 +173,18 @@ public class SnapshotWorker : BackgroundService, ISnapshotWorker
 
         _logger.LogInformation("Creating snapshot for aggregate {AggregateId}", aggregateId);
 
+        await TryCreateSnapshotAsync(aggregateId, cancellationToken);
+    }
+
+    /// <summary>
+    /// Rebuilds the aggregate from its stored events and persists a snapshot stamped with the replayed version.
+    /// </summary>
+    /// <returns>
+    /// <see langword="true"/> when a snapshot was persisted; <see langword="false"/> when the stream is empty,
+    /// the snapshot could not be saved, or an exception was raised (logged, not rethrown).
+    /// </returns>
+    private async Task<bool> TryCreateSnapshotAsync(string aggregateId, CancellationToken cancellationToken)
+    {
         try
         {
             var events = await _eventStore.GetEventsAsync(aggregateId, cancellationToken);
@@ -178,31 +192,34 @@ public class SnapshotWorker : BackgroundService, ISnapshotWorker
             if (events.Count == 0)
             {
                 _logger.LogWarning("No events found for aggregate {AggregateId}, skipping snapshot", aggregateId);
-                return;
+                return false;
             }
 
             // Rebuild aggregate state from events
             var account = new Account(aggregateId);
             account.ReplayEvents(events);
 
-            // Create and persist snapshot
-            var result = await _snapshotService.CreateSnapshotAsync(account, aggregateId, events.Count, cancellationToken);
+            // Stamp with the aggregate version, not the event count: after compaction the stream
+            // no longer starts at version 1, so the count understates the version.
+            var result = await _snapshotService.CreateSnapshotAsync(account, aggregateId, account.Version, cancellationToken);
 
             if (!result.IsSuccess)
             {
                 _logger.LogError("Failed to save snapshot for aggregate {AggregateId}: {Error}", aggregateId, result.Error);
-                return;
+                return false;
             }
 
             _logger.LogInformation(
                 "Snapshot created for aggregate {AggregateId} at event version {Version}",
                 aggregateId,
-                events.Count
+                account.Version
             );
+            return true;
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Error creating snapshot for aggregate {AggregateId}", aggregateId);
+            return false;
         }
     }
 
@@ -247,6 +264,7 @@ public class SnapshotWorker : BackgroundService, ISnapshotWorker
 
             // Process each aggregate
             var snapshotsCreated = 0;
+            var snapshotsFailed = 0;
             foreach (var aggregateId in aggregateIds)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -284,7 +302,7 @@ public class SnapshotWorker : BackgroundService, ISnapshotWorker
                     {
                         // Get latest snapshot to determine events since snapshot
                         var snapshotResult = await _snapshotService.GetLatestSnapshotAsync(aggregateId, cancellationToken);
-                        if (snapshotResult.IsSuccess && snapshotResult.Data != null)
+                        if (snapshotResult.IsSuccess)
                         {
                             lastSnapshotVersion = snapshotResult.Data.Version;
                         }
@@ -311,14 +329,25 @@ public class SnapshotWorker : BackgroundService, ISnapshotWorker
                             _eventsThresholdForSnapshot
                         );
 
-                        await CreateSnapshotAsync(aggregateId, cancellationToken);
-                        snapshotsCreated++;
+                        if (await TryCreateSnapshotAsync(aggregateId, cancellationToken))
+                        {
+                            snapshotsCreated++;
+                        }
+                        else
+                        {
+                            snapshotsFailed++;
+                        }
                     }
                 }
                 catch (Exception ex)
                 {
                     _logger.LogError(ex, "Error processing aggregate {AggregateId} for snapshots", aggregateId);
                 }
+            }
+
+            if (snapshotsFailed > 0)
+            {
+                RecordFailedCycle();
             }
 
             _logger.LogInformation("Snapshot processing complete. Created {Count} new snapshots", snapshotsCreated);
