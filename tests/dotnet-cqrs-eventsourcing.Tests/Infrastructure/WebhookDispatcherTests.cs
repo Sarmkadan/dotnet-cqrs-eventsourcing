@@ -6,9 +6,12 @@
 
 using System.Net;
 using System.Reflection;
+using DotNetCqrsEventSourcing.Configuration;
 using DotNetCqrsEventSourcing.Domain.Events;
 using DotNetCqrsEventSourcing.Infrastructure.Integration;
+using DotNetCqrsEventSourcing.Shared.Exceptions;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
 using Xunit;
 
 namespace DotNetCqrsEventSourcing.Tests.Infrastructure;
@@ -26,6 +29,63 @@ namespace DotNetCqrsEventSourcing.Tests.Infrastructure;
 public class WebhookDispatcherTests
 {
     private const string WebhookUrl = "https://hooks.example.test/accounts";
+    private const string TestSecret = "test-webhook-secret";
+
+    /// <summary>
+    /// Verifies that the signature equals the HMAC-SHA256 of <c>{timestamp}.{payload}</c> under the configured secret.
+    /// The expected value was computed outside the test suite with
+    /// <c>openssl dgst -sha256 -hmac</c>, so the test does not reuse the implementation's own HMAC code.
+    /// </summary>
+    [Fact]
+    public void ComputeSignature_KnownSecretAndPayload_MatchesIndependentHmac()
+    {
+        var dispatcher = CreateDispatcher(TestSecret);
+
+        var signature = InvokeComputeSignature(dispatcher, "{\"accountId\":\"acc-1\"}", "1700000000");
+
+        Assert.Equal("GODx8MA3cUQINgeLUdRG39gyfFYxAxgenuHZnS7sGXk=", signature);
+    }
+
+    /// <summary>
+    /// Verifies that changing only the timestamp changes the signature, so a captured delivery
+    /// cannot be replayed under a fresh timestamp.
+    /// </summary>
+    [Fact]
+    public void ComputeSignature_DifferentTimestamp_ProducesDifferentSignature()
+    {
+        var dispatcher = CreateDispatcher(TestSecret);
+
+        var signature = InvokeComputeSignature(dispatcher, "{\"accountId\":\"acc-1\"}", "1700000001");
+
+        Assert.Equal("HEuYXfRG0gNbGw0TWRcVBFE5bij3q3MoUcCh8nwkCeA=", signature);
+    }
+
+    /// <summary>
+    /// Verifies that construction fails when no secret is configured, instead of falling back to a default key.
+    /// </summary>
+    /// <param name="secret">The configured secret value under test.</param>
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("   ")]
+    public void Constructor_MissingSecret_ThrowsConfigurationException(string? secret)
+    {
+        using var httpClient = new HttpClient(new CountingHandler(HttpStatusCode.OK));
+
+        Assert.Throws<ConfigurationException>(() =>
+            new WebhookDispatcher(httpClient, NullLogger<WebhookDispatcher>.Instance, Options.Create(new WebhookOptions { Secret = secret })));
+    }
+
+    /// <summary>
+    /// Verifies that construction succeeds when a secret is configured.
+    /// </summary>
+    [Fact]
+    public void Constructor_ConfiguredSecret_DoesNotThrow()
+    {
+        var exception = Record.Exception(() => CreateDispatcher(TestSecret));
+
+        Assert.Null(exception);
+    }
 
     /// <summary>
     /// Verifies that a 503 response is attempted the full retry budget of three times.
@@ -79,7 +139,7 @@ public class WebhookDispatcherTests
     {
         var handler = new CountingHandler(statusCode);
         using var httpClient = new HttpClient(handler);
-        var dispatcher = new WebhookDispatcher(httpClient, NullLogger<WebhookDispatcher>.Instance);
+        var dispatcher = CreateDispatcher(TestSecret, httpClient);
 
         var registration = new WebhookRegistration
         {
@@ -103,6 +163,30 @@ public class WebhookDispatcherTests
         await task;
 
         return handler.Calls;
+    }
+
+    /// <summary>
+    /// Creates a dispatcher configured with the given secret, using a throwaway <see cref="HttpClient"/> when none is supplied.
+    /// </summary>
+    private static WebhookDispatcher CreateDispatcher(string? secret, HttpClient? httpClient = null)
+    {
+        return new WebhookDispatcher(
+            httpClient ?? new HttpClient(new CountingHandler(HttpStatusCode.OK)),
+            NullLogger<WebhookDispatcher>.Instance,
+            Options.Create(new WebhookOptions { Secret = secret }));
+    }
+
+    /// <summary>
+    /// Invokes the private <c>ComputeSignature</c> method via reflection.
+    /// </summary>
+    private static string InvokeComputeSignature(WebhookDispatcher dispatcher, string payload, string timestamp)
+    {
+        var method = typeof(WebhookDispatcher).GetMethod(
+            "ComputeSignature",
+            BindingFlags.NonPublic | BindingFlags.Instance)
+            ?? throw new InvalidOperationException("ComputeSignature not found.");
+
+        return (string)method.Invoke(dispatcher, new object[] { payload, timestamp })!;
     }
 
     /// <summary>

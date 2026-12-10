@@ -4,6 +4,7 @@
 // CTO & Software Architect
 // =============================================================================
 
+using DotNetCqrsEventSourcing.Configuration;
 using DotNetCqrsEventSourcing.Infrastructure.Caching;
 using DotNetCqrsEventSourcing.Infrastructure.Events;
 using DotNetCqrsEventSourcing.Infrastructure.Formatters;
@@ -104,6 +105,8 @@ public static class InfrastructureConfiguration
     private static IServiceCollection AddIntegration(this IServiceCollection services, IConfiguration configuration)
     {
         services.AddStandardHttpClients();
+        services.AddOptions<WebhookOptions>()
+            .Bind(configuration.GetSection(WebhookOptions.SectionName));
         services.AddScoped<IWebhookDispatcher, WebhookDispatcher>();
         return services;
     }

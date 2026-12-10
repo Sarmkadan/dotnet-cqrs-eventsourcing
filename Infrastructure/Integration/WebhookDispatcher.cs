@@ -5,8 +5,11 @@
 // =============================================================================
 
 using System.Text.Json;
+using DotNetCqrsEventSourcing.Configuration;
 using DotNetCqrsEventSourcing.Domain.Events;
+using DotNetCqrsEventSourcing.Shared.Exceptions;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 using DotNetCqrsEventSourcing.Infrastructure.Utilities;
 
 namespace DotNetCqrsEventSourcing.Infrastructure.Integration;
@@ -51,6 +54,7 @@ public class WebhookDispatcher : IWebhookDispatcher
     private readonly ILogger<WebhookDispatcher> _logger;
     private readonly List<WebhookRegistration> _registrations = new();
     private readonly object _registrationsLock = new();
+    private readonly byte[] _signingKey;
 
     private const int MaxRetries = 3;
     private const int TimeoutSeconds = 10;
@@ -60,13 +64,27 @@ public class WebhookDispatcher : IWebhookDispatcher
     /// </summary>
     /// <param name="httpClient">The HTTP client used to deliver webhook payloads.</param>
     /// <param name="logger">The logger used to record dispatch activity.</param>
+    /// <param name="options">The options that supply the shared secret used to sign every delivery.</param>
     /// <exception cref="ArgumentNullException">
-    /// Thrown when <paramref name="httpClient"/> or <paramref name="logger"/> is <c>null</c>.
+    /// Thrown when <paramref name="httpClient"/>, <paramref name="logger"/> or <paramref name="options"/> is <c>null</c>.
     /// </exception>
-    public WebhookDispatcher(HttpClient httpClient, ILogger<WebhookDispatcher> logger)
+    /// <exception cref="ConfigurationException">
+    /// Thrown when <see cref="WebhookOptions.Secret"/> is <c>null</c>, empty or whitespace.
+    /// No built-in default key is used.
+    /// </exception>
+    public WebhookDispatcher(HttpClient httpClient, ILogger<WebhookDispatcher> logger, IOptions<WebhookOptions> options)
     {
         _httpClient = httpClient ?? throw new ArgumentNullException(nameof(httpClient));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
+        ArgumentNullException.ThrowIfNull(options);
+
+        var secret = options.Value.Secret;
+        if (string.IsNullOrWhiteSpace(secret))
+        {
+            throw ConfigurationException.MissingRequiredConfiguration("Webhook:Secret");
+        }
+
+        _signingKey = System.Text.Encoding.UTF8.GetBytes(secret);
         _httpClient.Timeout = TimeSpan.FromSeconds(TimeoutSeconds);
     }
 
@@ -206,7 +224,8 @@ public class WebhookDispatcher : IWebhookDispatcher
         };
 
         var json = JsonSerializer.Serialize(payload);
-        var signature = ComputeSignature(json);
+        var timestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString(System.Globalization.CultureInfo.InvariantCulture);
+        var signature = ComputeSignature(json, timestamp);
         var idempotencyKey = @event.CorrelationId;
 
         for (int attempt = 0; attempt < MaxRetries; attempt++)
@@ -215,6 +234,7 @@ public class WebhookDispatcher : IWebhookDispatcher
             {
                 using var content = new StringContent(json, System.Text.Encoding.UTF8, "application/json");
                 content.Headers.Add("X-Webhook-Signature", signature);
+                content.Headers.Add("X-Webhook-Timestamp", timestamp);
                 content.Headers.Add("X-Idempotency-Key", idempotencyKey);
 
                 using var response = await _httpClient.PostAsync(registration.WebhookUrl, content, cancellationToken);
@@ -267,17 +287,17 @@ public class WebhookDispatcher : IWebhookDispatcher
     }
 
     /// <summary>
-    /// Computes HMAC signature for webhook payload verification.
-    /// Receiver can verify the signature to ensure the event came from this system.
+    /// Computes the Base64-encoded HMAC-SHA256 of <c>{timestamp}.{payload}</c> using the configured secret.
+    /// Receivers recompute the HMAC over the same string from the <c>X-Webhook-Timestamp</c> header and
+    /// reject deliveries whose timestamp falls outside their replay window.
     /// </summary>
-    private static string ComputeSignature(string payload)
+    /// <param name="payload">The serialized JSON body sent to the webhook.</param>
+    /// <param name="timestamp">The Unix time in seconds, sent in the <c>X-Webhook-Timestamp</c> header.</param>
+    /// <returns>The Base64-encoded signature sent in the <c>X-Webhook-Signature</c> header.</returns>
+    private string ComputeSignature(string payload, string timestamp)
     {
-        // In production, use a shared secret key
-        var secret = "webhook-secret-key";
-        using var hmac = new System.Security.Cryptography.HMACSHA256(
-            System.Text.Encoding.UTF8.GetBytes(secret)
-        );
-        var hash = hmac.ComputeHash(System.Text.Encoding.UTF8.GetBytes(payload));
+        using var hmac = new System.Security.Cryptography.HMACSHA256(_signingKey);
+        var hash = hmac.ComputeHash(System.Text.Encoding.UTF8.GetBytes($"{timestamp}.{payload}"));
         return Convert.ToBase64String(hash);
     }
 }
