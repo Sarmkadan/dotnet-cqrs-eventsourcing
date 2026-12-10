@@ -189,4 +189,48 @@ public class CacheServiceTests
         Assert.Equal("factory-value", result);
         Assert.Equal(1, factoryCallCount);
     }
+
+    /// <summary>
+    /// Verifies that concurrent hits on the same entry are all counted, so
+    /// <see cref="CacheStatistics.TotalHits"/> does not lose increments.
+    /// </summary>
+    [Fact]
+    public async Task GetAsync_ShouldCountEveryHit_WhenCalledConcurrently()
+    {
+        // Arrange
+        var key = "hot-key";
+        await _cacheService.SetAsync(key, "value");
+
+        // Act
+        Parallel.For(0, 1000, _ => _cacheService.GetAsync<string>(key).GetAwaiter().GetResult());
+
+        // Assert
+        Assert.Equal(1000, _cacheService.GetStatistics().TotalHits);
+    }
+
+    /// <summary>
+    /// Verifies that the per-key lock registry does not retain a semaphore for every key
+    /// that has passed through <c>GetOrCreateAsync</c>.
+    /// </summary>
+    [Fact]
+    public async Task GetOrCreateAsync_ShouldNotRetainKeyLocks_AfterCompletion()
+    {
+        // Arrange
+        var keyLocksField = typeof(InMemoryCacheService).GetField(
+            "_keyLocks",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+        Assert.NotNull(keyLocksField);
+
+        // Act
+        for (var i = 0; i < 10_000; i++)
+        {
+            await _cacheService.GetOrCreateAsync<string>($"account:{i}", _ => Task.FromResult<string?>("value"));
+        }
+
+        await _cacheService.RemoveByPatternAsync("*");
+
+        // Assert
+        var keyLocks = (System.Collections.IEnumerable)keyLocksField!.GetValue(_cacheService)!;
+        Assert.Empty(keyLocks);
+    }
 }

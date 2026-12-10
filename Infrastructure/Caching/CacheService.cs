@@ -51,7 +51,8 @@ public interface ICacheService
 public class InMemoryCacheService : ICacheService, IDisposable
 {
     private readonly ConcurrentDictionary<string, CacheEntry> _cache = new();
-    private readonly ConcurrentDictionary<string, SemaphoreSlim> _keyLocks = new();
+    private readonly ConcurrentDictionary<string, KeyLock> _keyLocks = new();
+    private readonly object _keyLockGate = new();
     private readonly ILogger<InMemoryCacheService> _logger;
     private readonly Timer _evictionTimer;
     private bool _disposed;
@@ -100,7 +101,7 @@ public class InMemoryCacheService : ICacheService, IDisposable
             }
 
             entry.LastAccessTime = DateTime.UtcNow;
-            entry.HitCount++;
+            Interlocked.Increment(ref entry.HitCount);
 
             return Task.FromResult(entry.Value as T);
         }
@@ -211,28 +212,68 @@ public class InMemoryCacheService : ICacheService, IDisposable
 
         // Serialize factory execution per key so concurrent misses for the same key
         // run the factory only once (cache-aside without a thundering herd).
-        var keyLock = _keyLocks.GetOrAdd(key, _ => new SemaphoreSlim(SemaphoreInitialCount, SemaphoreMaxCount));
-        await keyLock.WaitAsync(cancellationToken);
-
+        var keyLock = AcquireKeyLock(key);
         try
         {
-            cached = await GetAsync<T>(key, cancellationToken);
-            if (cached is not null)
-            {
-                return cached;
-            }
+            await keyLock.Semaphore.WaitAsync(cancellationToken);
 
-            var value = await factory(cancellationToken);
-            if (value is not null)
+            try
             {
-                await SetAsync(key, value, expiration, cancellationToken);
-            }
+                cached = await GetAsync<T>(key, cancellationToken);
+                if (cached is not null)
+                {
+                    return cached;
+                }
 
-            return value;
+                var value = await factory(cancellationToken);
+                if (value is not null)
+                {
+                    await SetAsync(key, value, expiration, cancellationToken);
+                }
+
+                return value;
+            }
+            finally
+            {
+                keyLock.Semaphore.Release();
+            }
         }
         finally
         {
-            keyLock.Release();
+            ReleaseKeyLock(key, keyLock);
+        }
+    }
+
+    /// <summary>
+    /// Returns the lock for <paramref name="key"/>, creating it if needed, and registers the caller as a holder.
+    /// </summary>
+    private KeyLock AcquireKeyLock(string key)
+    {
+        lock (_keyLockGate)
+        {
+            if (!_keyLocks.TryGetValue(key, out var keyLock))
+            {
+                keyLock = new KeyLock();
+                _keyLocks[key] = keyLock;
+            }
+
+            keyLock.RefCount++;
+            return keyLock;
+        }
+    }
+
+    /// <summary>
+    /// Unregisters the caller from the lock for <paramref name="key"/> and removes the lock once no holder or waiter remains.
+    /// </summary>
+    private void ReleaseKeyLock(string key, KeyLock keyLock)
+    {
+        lock (_keyLockGate)
+        {
+            keyLock.RefCount--;
+            if (keyLock.RefCount == 0)
+            {
+                _keyLocks.TryRemove(new KeyValuePair<string, KeyLock>(key, keyLock));
+            }
         }
     }
 
@@ -246,7 +287,7 @@ public class InMemoryCacheService : ICacheService, IDisposable
         return new CacheStatistics
         {
             TotalEntries = _cache.Count,
-            TotalHits = entries.Sum(e => e.HitCount),
+            TotalHits = entries.Sum(e => Interlocked.Read(ref e.HitCount)),
             ExpiredEntries = entries.Count(e => e.IsExpired),
             AverageEntryAge = entries.Count > 0
                 ? TimeSpan.FromSeconds(entries.Average(e => (DateTime.UtcNow - e.CreatedTime).TotalSeconds))
@@ -328,11 +369,19 @@ public class InMemoryCacheService : ICacheService, IDisposable
 
         foreach (var keyLock in _keyLocks.Values)
         {
-            keyLock.Dispose();
+            keyLock.Semaphore.Dispose();
         }
 
         _keyLocks.Clear();
         GC.SuppressFinalize(this);
+    }
+
+    private sealed class KeyLock
+    {
+        public SemaphoreSlim Semaphore { get; } = new(SemaphoreInitialCount, SemaphoreMaxCount);
+
+        /// <summary>Number of callers currently waiting on or holding <see cref="Semaphore"/>; guarded by the cache's key-lock gate.</summary>
+        public int RefCount { get; set; }
     }
 
     private class CacheEntry
@@ -341,7 +390,9 @@ public class InMemoryCacheService : ICacheService, IDisposable
         public DateTime CreatedTime { get; set; }
         public DateTime LastAccessTime { get; set; }
         public DateTime? ExpirationTime { get; set; }
-        public int HitCount { get; set; }
+
+        /// <summary>Number of successful reads; updated with <see cref="Interlocked"/> because readers run concurrently.</summary>
+        public long HitCount;
 
         public bool IsExpired => ExpirationTime.HasValue && DateTime.UtcNow > ExpirationTime;
     }
