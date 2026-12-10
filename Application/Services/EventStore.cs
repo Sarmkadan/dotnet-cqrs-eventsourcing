@@ -382,6 +382,46 @@ public class EventStore : IEventStore
         }
     }
 
+    /// <summary>
+    /// Streams events for the specified aggregate starting from a specific version (exclusive),
+    /// ordered by version. Enables incremental replay from a snapshot version without materializing
+    /// the full event list in memory.
+    /// </summary>
+    /// <param name="aggregateId">The aggregate ID.</param>
+    /// <param name="fromVersion">The version to start from (exclusive).</param>
+    /// <param name="cancellationToken">Token to cancel the operation.</param>
+    /// <returns>An async enumerable of domain events.</returns>
+    /// <exception cref="ArgumentNullException">Thrown when <paramref name="aggregateId"/> is <see langword="null"/>.</exception>
+    public async IAsyncEnumerable<DomainEvent> StreamEventsFromVersionAsync(string aggregateId, long fromVersion, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)
+    {
+        Guard.NotNull(aggregateId);
+
+        if (string.IsNullOrWhiteSpace(aggregateId))
+        {
+            throw new ValidationException("Aggregate ID cannot be null or whitespace.")
+                .WithError(nameof(aggregateId), "Aggregate ID is required");
+        }
+
+        if (fromVersion <= 0)
+        {
+            throw new ValidationException("From version must be positive.")
+                .WithError(nameof(fromVersion), "From version must be greater than zero");
+        }
+
+        // fromVersion is exclusive here, while the repository bound is inclusive, so shift by one.
+        // checked() turns a long.MaxValue input into an error instead of wrapping to a negative bound.
+        var inclusiveFromVersion = checked(fromVersion + 1);
+
+        await foreach (var envelope in _eventRepository.StreamEventsByAggregateIdAndVersionAsync(aggregateId, inclusiveFromVersion, cancellationToken))
+        {
+            var @event = DeserializeEvent(envelope);
+            if (@event is not null)
+            {
+                yield return @event;
+            }
+        }
+    }
+
     private List<DomainEvent> DeserializeEvents(List<EventEnvelope> envelopes)
     {
         var events = new List<DomainEvent>();

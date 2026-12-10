@@ -91,6 +91,23 @@ public abstract class AggregateRoot
     }
 
     /// <summary>
+    /// Reconstructs the aggregate state by replaying its event history asynchronously from a stream.
+    /// </summary>
+    /// <param name="events">The async enumerable of domain events to replay in sequence.</param>
+    /// <param name="cancellationToken">Token to cancel the operation.</param>
+    /// <exception cref="ArgumentNullException">Thrown when <paramref name="events"/> is <see langword="null"/>.</exception>
+    public async Task LoadFromHistoryAsync(IAsyncEnumerable<DomainEvent> events, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(events);
+
+        await foreach (var @event in events.WithCancellation(cancellationToken))
+        {
+            ApplyEvent(@event, isFromHistory: true);
+            Version = @event.AggregateVersion;
+        }
+    }
+
+    /// <summary>
     /// Records a new domain event on the aggregate: stamps it with the aggregate
     /// identity, type, next version, occurrence time, and tenant, then applies it
     /// to state and adds it to the uncommitted event list.

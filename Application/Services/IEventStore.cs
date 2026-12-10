@@ -90,6 +90,17 @@ public interface IEventStore
     Task<Result<List<DomainEvent>>> GetEventsByPartitionKeyAsync(string partitionKey, int pageNumber = 1, int pageSize = 100, CancellationToken cancellationToken = default);
 
     /// <summary>
+    /// Streams events for the specified aggregate starting from a specific version (exclusive),
+    /// ordered by version. Enables incremental replay from a snapshot version without materializing
+    /// the full event list in memory.
+    /// </summary>
+    /// <param name="aggregateId">The aggregate ID.</param>
+    /// <param name="fromVersion">The version to start from (exclusive).</param>
+    /// <param name="cancellationToken">Token to cancel the operation.</param>
+    /// <returns>An async enumerable of domain events.</returns>
+    IAsyncEnumerable<DomainEvent> StreamEventsFromVersionAsync(string aggregateId, long fromVersion, CancellationToken cancellationToken = default);
+
+    /// <summary>
     /// Convenience wrapper over <see cref="GetEventStreamAsync"/> that returns the raw
     /// event list directly, yielding an empty list when the stream is missing or the
     /// underlying call fails.

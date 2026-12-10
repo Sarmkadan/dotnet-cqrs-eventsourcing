@@ -96,4 +96,15 @@ public interface IEventRepository
     /// Returns the number of events that were removed.
     /// </summary>
     Task<Result<int>> DeleteEventsBeforeVersionAsync(string aggregateId, long beforeVersion, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Streams events for the specified aggregate whose version is greater than or equal to
+    /// <paramref name="fromVersion"/>, ordered by version. Enables incremental replay from a
+    /// known version without materializing the full event list in memory.
+    /// </summary>
+    /// <param name="aggregateId">The identifier of the aggregate.</param>
+    /// <param name="fromVersion">The inclusive lower-bound version to start from.</param>
+    /// <param name="cancellationToken">A token to cancel the operation.</param>
+    /// <returns>An async enumerable of event envelopes.</returns>
+    IAsyncEnumerable<EventEnvelope> StreamEventsByAggregateIdAndVersionAsync(string aggregateId, long fromVersion, CancellationToken cancellationToken = default);
 }

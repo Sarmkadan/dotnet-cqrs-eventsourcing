@@ -165,6 +165,9 @@ public sealed class SnapshotWorkerTests
         public Task<Result<List<DomainEvent>>> GetEventStreamFromVersionAsync(string aggregateId, long fromVersion, CancellationToken cancellationToken = default)
             => inner.GetEventStreamFromVersionAsync(aggregateId, fromVersion, cancellationToken);
 
+        public IAsyncEnumerable<DomainEvent> StreamEventsFromVersionAsync(string aggregateId, long fromVersion, CancellationToken cancellationToken = default)
+            => inner.StreamEventsFromVersionAsync(aggregateId, fromVersion, cancellationToken);
+
         public Task<Result<long>> GetAggregateVersionAsync(string aggregateId, CancellationToken cancellationToken = default)
             => inner.GetAggregateVersionAsync(aggregateId, cancellationToken);
 

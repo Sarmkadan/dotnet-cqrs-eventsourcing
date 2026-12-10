@@ -77,6 +77,112 @@ public class AccountRepository : IRepository<Account>
     }
 
     /// <summary>
+    /// Rehydrates the account with the specified identifier from its event stream starting from a specific version.
+    /// Uses streaming to avoid materializing the full event list in memory.
+    /// </summary>
+    /// <param name="id">The account identifier.</param>
+    /// <param name="fromVersion">The version to start from (exclusive). Events with version greater than this will be replayed.</param>
+    /// <param name="cancellationToken">Token to cancel the operation.</param>
+    /// <returns>A result containing the rehydrated account, or a failure if it does not exist or cannot be loaded.</returns>
+    /// <exception cref="ArgumentNullException">Thrown when <paramref name="id"/> is <see langword="null"/>.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">Thrown when <paramref name="fromVersion"/> is less than or equal to zero.</exception>
+    public async Task<Result<Account>> GetByIdFromVersionAsync(string id, long fromVersion, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(id);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(fromVersion);
+
+        try
+        {
+            // Get events from event store starting from the specified version
+            var eventsResult = await _eventRepository.GetEventsByAggregateIdAndVersionAsync(id, fromVersion + 1, cancellationToken);
+            eventsResult.ThrowIfFailure();
+
+            if (eventsResult.Data!.Count == 0)
+            {
+                return Result<Account>.Failure("NOT_FOUND", $"Account {id} not found or no events after version {fromVersion}");
+            }
+
+            // Reconstruct account from events
+            var account = new Account(id);
+            var domainEvents = DeserializeEvents(eventsResult.Data);
+            account.LoadFromHistory(domainEvents);
+
+            return Result<Account>.Success(account);
+        }
+        catch (Exception ex)
+        {
+            return Result<Account>.Failure("RETRIEVE_FAILED", ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// Rehydrates the account with the specified identifier from its event stream starting from a specific version using streaming.
+    /// Uses IAsyncEnumerable to avoid materializing the full event list in memory.
+    /// </summary>
+    /// <param name="id">The account identifier.</param>
+    /// <param name="fromVersion">The version to start from (exclusive). Events with version greater than this will be replayed.</param>
+    /// <param name="cancellationToken">Token to cancel the operation.</param>
+    /// <returns>A result containing the rehydrated account, or a failure if it does not exist or cannot be loaded.</returns>
+    /// <exception cref="ArgumentNullException">Thrown when <paramref name="id"/> is <see langword="null"/>.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">Thrown when <paramref name="fromVersion"/> is less than or equal to zero.</exception>
+    public async Task<Result<Account>> GetByIdFromVersionStreamingAsync(string id, long fromVersion, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(id);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(fromVersion);
+
+        try
+        {
+            // Check if aggregate exists by getting its version
+            var versionResult = await _eventRepository.GetAggregateVersionAsync(id, cancellationToken);
+            versionResult.ThrowIfFailure();
+
+            if (versionResult.Data == 0)
+            {
+                return Result<Account>.Failure("NOT_FOUND", $"Account {id} not found");
+            }
+
+            // Reconstruct account from streamed events
+            var account = new Account(id);
+            var stream = _eventRepository.StreamEventsByAggregateIdAndVersionAsync(id, fromVersion + 1, cancellationToken);
+            await account.LoadFromHistoryAsync(DeserializeEventsStream(stream), cancellationToken);
+
+            return Result<Account>.Success(account);
+        }
+        catch (Exception ex)
+        {
+            return Result<Account>.Failure("RETRIEVE_FAILED", ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// Deserializes a stream of event envelopes to domain events.
+    /// </summary>
+    private async IAsyncEnumerable<DomainEvent> DeserializeEventsStream(IAsyncEnumerable<EventEnvelope> envelopes, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)
+    {
+        await foreach (var envelope in envelopes.WithCancellation(cancellationToken))
+        {
+            var payload = _upcastingPipeline is null
+                ? envelope.EventData
+                : _upcastingPipeline.UpcastToCurrentVersion(envelope);
+
+            DomainEvent? domainEvent = envelope.EventType switch
+            {
+                "AccountCreated" => JsonSerializer.Deserialize<AccountCreatedEvent>(payload),
+                "MoneyDeposited" => JsonSerializer.Deserialize<MoneyDepositedEvent>(payload),
+                "MoneyWithdrawn" => JsonSerializer.Deserialize<MoneyWithdrawnEvent>(payload),
+                "BalanceUpdated" => JsonSerializer.Deserialize<BalanceUpdatedEvent>(payload),
+                "AccountClosed" => JsonSerializer.Deserialize<AccountClosedEvent>(payload),
+                _ => throw new DomainException($"Unknown event type: {envelope.EventType}", "UNKNOWN_EVENT_TYPE")
+            };
+
+            if (domainEvent is not null)
+            {
+                yield return domainEvent;
+            }
+        }
+    }
+
+    /// <summary>
     /// Appends the uncommitted events of the account to the event store and clears them on success.
     /// </summary>
     /// <param name="aggregate">The account whose uncommitted events should be persisted.</param>

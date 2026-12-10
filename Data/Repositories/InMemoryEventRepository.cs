@@ -368,4 +368,32 @@ public class InMemoryEventRepository : IEventRepository
             return Task.FromResult(Result<int>.Failure("DELETE_FAILED", ex.Message));
         }
     }
+
+    /// <summary>
+    /// Streams events for the specified aggregate whose version is at least <paramref name="fromVersion"/>, ordered by version.
+    /// </summary>
+    /// <param name="aggregateId">The aggregate identifier.</param>
+    /// <param name="fromVersion">The minimum aggregate version to include (inclusive).</param>
+    /// <param name="cancellationToken">Token to cancel the operation.</param>
+    /// <returns>An async enumerable of event envelopes.</returns>
+    /// <exception cref="ArgumentException">Thrown when <paramref name="aggregateId"/> is null or empty.</exception>
+    public async IAsyncEnumerable<EventEnvelope> StreamEventsByAggregateIdAndVersionAsync(string aggregateId, long fromVersion, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(aggregateId);
+
+        List<EventEnvelope> snapshot;
+        lock (_lockObject)
+        {
+            snapshot = _events
+                .Where(e => e.AggregateId == aggregateId && e.AggregateVersion >= fromVersion)
+                .OrderBy(e => e.AggregateVersion)
+                .ToList();
+        }
+
+        foreach (var envelope in snapshot)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            yield return envelope;
+        }
+    }
 }

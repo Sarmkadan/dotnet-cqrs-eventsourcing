@@ -155,6 +155,61 @@ public class EventStoreBenchmarks
     }
 
     /// <summary>
+    /// Benchmark: Aggregate replay performance (100,000 events) - synchronous
+    /// Measures the time to replay 100,000 events to reconstruct an aggregate state.
+    /// Tests extreme scalability scenarios with full materialization.
+    /// </summary>
+    [Benchmark]
+    [BenchmarkCategory("AggregateRoot")]
+    public async Task AggregateRoot_Replay100000EventsSync()
+    {
+        var aggregate = new Account(_testAggregateId);
+        var events = GenerateLargeEventList(100000);
+
+        aggregate.ReplayEvents(events);
+    }
+
+    /// <summary>
+    /// Benchmark: Aggregate replay performance (100,000 events) - streaming
+    /// Measures the time to replay 100,000 events using IAsyncEnumerable streaming.
+    /// Tests memory efficiency with large event streams.
+    /// </summary>
+    [Benchmark]
+    [BenchmarkCategory("AggregateRoot")]
+    public async Task AggregateRoot_Replay100000EventsStreaming()
+    {
+        var aggregate = new Account(_testAggregateId);
+        var events = GenerateLargeEventList(100000);
+
+        await aggregate.LoadFromHistoryAsync(ToAsyncEnumerable(events));
+    }
+
+    private List<DomainEvent> GenerateLargeEventList(int count)
+    {
+        var events = new List<DomainEvent>(count);
+        for (int i = 0; i < count; i++)
+        {
+            events.Add(new AccountCreatedEvent(
+                _testAggregateId,
+                $"ACC-{i:D6}",
+                $"Account Holder {i}",
+                "USD",
+                1000m + i,
+                DateTime.UtcNow.AddMinutes(-count + i)
+            ));
+        }
+        return events;
+    }
+
+    private async IAsyncEnumerable<DomainEvent> ToAsyncEnumerable(List<DomainEvent> events)
+    {
+        foreach (var @event in events)
+        {
+            yield return @event;
+        }
+    }
+
+    /// <summary>
     /// Benchmark: Event retrieval by aggregate ID
     /// Measures the performance of retrieving all events for a specific aggregate.
     /// This is a common operation for read models and projections.

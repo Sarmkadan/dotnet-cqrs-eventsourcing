@@ -5,6 +5,7 @@
     <RootNamespace>dotnet_cqrs_eventsourcing.Benchmarks</RootNamespace>
     <IsPackable>false</IsPackable>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <OutputType>Exe</OutputType>
     <!-- Samples, tests and benchmarks are not public API; CS1591 is noise here. Doc generation is enabled only so IDE0005 runs on build. -->
     <NoWarn>$(NoWarn);CS1591</NoWarn>
   </PropertyGroup>
