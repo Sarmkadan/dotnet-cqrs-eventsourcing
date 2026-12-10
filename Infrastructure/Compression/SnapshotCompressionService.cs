@@ -6,6 +6,7 @@
 
 using System.IO.Compression;
 using System.Text;
+using System.Text.Json;
 using DotNetCqrsEventSourcing.Domain.Snapshots;
 using DotNetCqrsEventSourcing.Shared.Results;
 
@@ -29,6 +30,8 @@ public interface ISnapshotCompressionService
     /// <summary>
     /// Decompresses the snapshot's <c>AggregateData</c> and returns the original
     /// JSON string. Returns the raw data unchanged if the snapshot is not compressed.
+    /// Payloads written without the format marker are read as legacy GZip+Base64 data,
+    /// and, if that fails, as plain JSON; anything else yields a failure result.
     /// </summary>
     Task<Result<string>> DecompressAsync(
         AggregateSnapshot snapshot,
@@ -47,6 +50,12 @@ public interface ISnapshotCompressionService
 /// </summary>
 public sealed class SnapshotCompressionService : ISnapshotCompressionService
 {
+    /// <summary>
+    /// Marker prefixed to compressed payloads. It contains <c>:</c>, which is outside the
+    /// Base64 alphabet, so marked payloads can never be mistaken for legacy unmarked ones.
+    /// </summary>
+    private const string CompressedPayloadPrefix = "GZIP1:";
+
     private readonly ILogger<SnapshotCompressionService> _logger;
     private long _totalOriginalBytes;
     private long _totalCompressedBytes;
@@ -95,7 +104,9 @@ public sealed class SnapshotCompressionService : ISnapshotCompressionService
             var compressed = output.ToArray();
 
             snapshot.UncompressedSize = originalBytes.Length;
-            snapshot.AggregateData = Convert.ToBase64String(compressed);
+            // Zero-byte output (empty input) stays empty, as before, so it is not marked.
+            var encoded = Convert.ToBase64String(compressed);
+            snapshot.AggregateData = encoded.Length == 0 ? encoded : CompressedPayloadPrefix + encoded;
             snapshot.MarkCompressed(compressed.Length);
             snapshot.ComputeChecksum();
 
@@ -138,16 +149,7 @@ public sealed class SnapshotCompressionService : ISnapshotCompressionService
 
         try
         {
-            var compressedBytes = Convert.FromBase64String(snapshot.AggregateData);
-
-            using var input = new MemoryStream(compressedBytes);
-            using var output = new MemoryStream();
-            await using (var gzip = new GZipStream(input, CompressionMode.Decompress))
-            {
-                await gzip.CopyToAsync(output, cancellationToken);
-            }
-
-            var decompressed = Encoding.UTF8.GetString(output.ToArray());
+            var decompressed = await InflateAsync(snapshot.AggregateData, cancellationToken);
 
             _logger.LogDebug(
                 "Decompressed snapshot {AggregateId}@v{Version}: {Size}B",
@@ -155,11 +157,64 @@ public sealed class SnapshotCompressionService : ISnapshotCompressionService
 
             return Result<string>.Success(decompressed);
         }
+        catch (Exception) when (IsJsonObject(snapshot.AggregateData))
+        {
+            _logger.LogWarning(
+                "Snapshot {AggregateId}@v{Version} is not GZip-encoded; reading it as a plain JSON payload",
+                snapshot.AggregateId, snapshot.Version);
+
+            return Result<string>.Success(snapshot.AggregateData);
+        }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to decompress snapshot {AggregateId}@v{Version}",
                 snapshot.AggregateId, snapshot.Version);
             return Result<string>.Failure("DECOMPRESSION_FAILED", ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// Inflates a stored payload. A payload carrying <see cref="CompressedPayloadPrefix"/> is
+    /// decoded directly; an unmarked payload is treated as legacy Base64-encoded GZip data.
+    /// </summary>
+    /// <param name="payload">The stored snapshot data.</param>
+    /// <param name="cancellationToken">A cancellation token.</param>
+    /// <returns>The decompressed UTF-8 text.</returns>
+    /// <exception cref="FormatException">Thrown when the payload is not valid Base64.</exception>
+    /// <exception cref="InvalidDataException">Thrown when the decoded bytes are not a valid GZip stream.</exception>
+    private static async Task<string> InflateAsync(string payload, CancellationToken cancellationToken)
+    {
+        var encoded = payload.StartsWith(CompressedPayloadPrefix, StringComparison.Ordinal)
+            ? payload[CompressedPayloadPrefix.Length..]
+            : payload;
+
+        var compressedBytes = Convert.FromBase64String(encoded);
+
+        using var input = new MemoryStream(compressedBytes);
+        using var output = new MemoryStream();
+        await using (var gzip = new GZipStream(input, CompressionMode.Decompress))
+        {
+            await gzip.CopyToAsync(output, cancellationToken);
+        }
+
+        return Encoding.UTF8.GetString(output.ToArray());
+    }
+
+    /// <summary>
+    /// Determines whether the text is a syntactically valid JSON object.
+    /// </summary>
+    /// <param name="text">The text to inspect.</param>
+    /// <returns><see langword="true"/> when the text parses as a JSON object; otherwise <see langword="false"/>.</returns>
+    private static bool IsJsonObject(string text)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(text);
+            return document.RootElement.ValueKind == JsonValueKind.Object;
+        }
+        catch (JsonException)
+        {
+            return false;
         }
     }
 

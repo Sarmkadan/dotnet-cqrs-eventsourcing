@@ -193,8 +193,22 @@ public interface ISnapshotService
         }
 
         var aggregateJson = AggregateSnapshot.TryUnwrapCurrentSchema(snapshotResult.Data.AggregateData);
-        return aggregateJson is null
-            ? null
-            : new AggregateSnapshot(aggregateJson, snapshotResult.Data.Version);
+        if (aggregateJson is null)
+        {
+            return null;
+        }
+
+        var snapshot = new AggregateSnapshot(aggregateJson, snapshotResult.Data.Version);
+        try
+        {
+            // Materialize once so a corrupted payload degrades to full replay here, not during rehydration.
+            _ = snapshot.RestoreAggregate();
+        }
+        catch (System.Text.Json.JsonException)
+        {
+            return null;
+        }
+
+        return snapshot;
     }
 }
