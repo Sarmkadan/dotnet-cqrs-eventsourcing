@@ -6,6 +6,7 @@
 
 namespace DotNetCqrsEventSourcing.Domain.ValueObjects;
 
+using System.Globalization;
 using Shared.Constants;
 using Shared.Exceptions;
 
@@ -171,7 +172,7 @@ public class Money : IEquatable<Money>
     /// Returns a string representation of the amount with two decimal places followed by the currency code.
     /// </summary>
     /// <returns>A formatted string such as <c>10.00 USD</c>.</returns>
-    public override string ToString() => $"{Amount:F2} {Currency}";
+    public override string ToString() => $"{Amount.ToString("F2", CultureInfo.InvariantCulture)} {Currency}";
 
     /// <summary>
     /// Determines whether two <see cref="Money"/> values are equal.

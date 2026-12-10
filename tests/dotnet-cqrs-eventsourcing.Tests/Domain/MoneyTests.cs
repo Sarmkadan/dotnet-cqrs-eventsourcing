@@ -6,6 +6,7 @@
 
 namespace DotNetCqrsEventSourcing.Tests.Domain;
 
+using System.Globalization;
 using DotNetCqrsEventSourcing.Domain.ValueObjects;
 using DotNetCqrsEventSourcing.Shared.Constants;
 using DotNetCqrsEventSourcing.Shared.Exceptions;
@@ -190,4 +191,24 @@ public sealed class MoneyTests
         (a == b).Should().BeFalse();
         (a != b).Should().BeTrue();
     }
+
+    /// <summary>
+    /// Verifies that ToString uses invariant formatting regardless of the current culture.
+    /// </summary>
+    [Fact]
+    public void ToString_GermanCulture_UsesInvariantFormatting()
+    {
+        var originalCulture = CultureInfo.CurrentCulture;
+        try
+        {
+            CultureInfo.CurrentCulture = new CultureInfo("de-DE");
+
+            new Money(10.5m, "EUR").ToString().Should().Be("10.50 EUR");
+        }
+        finally
+        {
+            CultureInfo.CurrentCulture = originalCulture;
+        }
+    }
 }
+
