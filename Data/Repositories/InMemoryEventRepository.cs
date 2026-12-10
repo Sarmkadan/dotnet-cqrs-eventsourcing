@@ -32,6 +32,7 @@ public class InMemoryEventRepository : IEventRepository
 
     /// <summary>
     /// Saves a batch of event envelopes, checking optimistic concurrency per aggregate.
+    /// The batch is all-or-nothing: if any envelope conflicts, no envelope in the batch is stored.
     /// </summary>
     /// <param name="envelopes">The event envelopes to save, in order.</param>
     /// <param name="cancellationToken">Token to cancel the operation.</param>
@@ -44,12 +45,31 @@ public class InMemoryEventRepository : IEventRepository
         {
             lock (_lockObject)
             {
+                // Validate the whole batch before mutating the store so a conflict leaves every stream unchanged.
+                var aggregateIds = new HashSet<string>(envelopes.Select(e => e.AggregateId));
+                var currentVersions = new Dictionary<string, long>(aggregateIds.Count);
+                foreach (var stored in _events)
+                {
+                    if (!aggregateIds.Contains(stored.AggregateId))
+                    {
+                        continue;
+                    }
+
+                    if (!currentVersions.TryGetValue(stored.AggregateId, out var knownVersion) || stored.AggregateVersion > knownVersion)
+                    {
+                        currentVersions[stored.AggregateId] = stored.AggregateVersion;
+                    }
+                }
+
+                foreach (var aggregateId in aggregateIds)
+                {
+                    currentVersions.TryAdd(aggregateId, -1);
+                }
+
                 foreach (var envelope in envelopes)
                 {
-                    // Check for optimistic concurrency
-                    var aggregateEvents = _events.Where(e => e.AggregateId == envelope.AggregateId).ToList();
-                    var maxVersion = aggregateEvents.Count > 0 ? aggregateEvents.Max(e => e.AggregateVersion) : -1;
-
+                    // Each envelope must be strictly greater than the stored max and any earlier envelope in this batch.
+                    var maxVersion = currentVersions[envelope.AggregateId];
                     if (envelope.AggregateVersion <= maxVersion)
                     {
                         return Task.FromResult(Result.Failure(
@@ -58,9 +78,15 @@ public class InMemoryEventRepository : IEventRepository
                         ));
                     }
 
-                    envelope.ComputeChecksum();
-                    _events.Add(envelope);
+                    currentVersions[envelope.AggregateId] = envelope.AggregateVersion;
                 }
+
+                foreach (var envelope in envelopes)
+                {
+                    envelope.ComputeChecksum();
+                }
+
+                _events.AddRange(envelopes);
             }
 
             return Task.FromResult(Result.Success());
