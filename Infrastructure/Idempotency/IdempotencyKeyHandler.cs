@@ -5,9 +5,11 @@
 // =============================================================================
 
 using System.Collections.Concurrent;
-using System.Security.Cryptography;
-using System.Text;
 using DotNetCqrsEventSourcing.Infrastructure.Utilities;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 
 namespace DotNetCqrsEventSourcing.Infrastructure.Idempotency;
 
@@ -33,6 +35,19 @@ public interface IIdempotencyKeyHandler
     Task RecordResultAsync(string idempotencyKey, IdempotencyResult result, CancellationToken cancellationToken = default);
 
     /// <summary>
+    /// Marks an idempotency key as in flight. Returns true if the caller now holds the reservation,
+    /// false if another request already holds it. Every successful reservation must be followed by
+    /// <see cref="ReleaseAsync"/>, even when the request fails.
+    /// </summary>
+    Task<bool> TryReserveAsync(string idempotencyKey, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Releases an in-flight reservation taken by <see cref="TryReserveAsync"/>. Releasing a key
+    /// that is not reserved is a no-op.
+    /// </summary>
+    Task ReleaseAsync(string idempotencyKey, CancellationToken cancellationToken = default);
+
+    /// <summary>
     /// Clears all stored idempotency keys (useful in tests).
     /// </summary>
     Task ClearAsync(CancellationToken cancellationToken = default);
@@ -41,6 +56,7 @@ public interface IIdempotencyKeyHandler
 public class InMemoryIdempotencyKeyHandler : IIdempotencyKeyHandler
 {
     private readonly ConcurrentDictionary<string, StoredIdempotencyResult> _store = new();
+    private readonly ConcurrentDictionary<string, byte> _inFlight = new();
     private readonly ILogger<InMemoryIdempotencyKeyHandler> _logger;
     private readonly TimeSpan _retentionPeriod;
     private readonly Timer _cleanupTimer;
@@ -97,6 +113,21 @@ public class InMemoryIdempotencyKeyHandler : IIdempotencyKeyHandler
         return Task.CompletedTask;
     }
 
+    public Task<bool> TryReserveAsync(string idempotencyKey, CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(idempotencyKey);
+
+        return Task.FromResult(_inFlight.TryAdd(idempotencyKey, 0));
+    }
+
+    public Task ReleaseAsync(string idempotencyKey, CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(idempotencyKey);
+
+        _inFlight.TryRemove(idempotencyKey, out _);
+        return Task.CompletedTask;
+    }
+
     public Task ClearAsync(CancellationToken cancellationToken = default)
     {
         _store.Clear();
@@ -150,6 +181,12 @@ public class IdempotencyResult
     public string ResponseBody { get; set; } = string.Empty;
 
     /// <summary>
+    /// Content-Type header of the original response, or null if the response did not set one.
+    /// Replayed responses set the same value.
+    /// </summary>
+    public string? ContentType { get; set; }
+
+    /// <summary>
     /// When this result was originally recorded.
     /// </summary>
     public DateTime RecordedAt { get; set; }
@@ -189,49 +226,89 @@ public sealed class IdempotencyMiddleware
             return;
         }
 
-        var idempotencyKey = idempotencyKeyValue.ToString();
+        var requestAborted = context.RequestAborted;
+        var request = context.Request;
+        var scopedKey = BuildScopedKey(request.Method, request.Path.Value ?? string.Empty, idempotencyKeyValue.ToString());
 
-        // Check if this operation was already processed
-        var previousResult = await _idempotencyHandler.GetPreviousResultAsync(idempotencyKey);
-
-        if (previousResult is not null)
+        // Reserve before reading the stored result. A duplicate that arrives while the first request is
+        // in flight gets 409 instead of running the operation again; a request that reserves after the
+        // first one released has the first one's recorded result visible to it.
+        if (!await _idempotencyHandler.TryReserveAsync(scopedKey, requestAborted))
         {
-            _logger.LogInformation("Returning cached result for idempotency key: {IdempotencyKey}", idempotencyKey);
-
-            context.Response.StatusCode = previousResult.StatusCode;
-            await context.Response.WriteAsync(previousResult.ResponseBody);
+            _logger.LogInformation("Idempotent request already in flight: {Method} {Path}", request.Method, request.Path.Value);
+            context.Response.StatusCode = StatusCodes.Status409Conflict;
             return;
         }
 
-        // Capture response for future idempotency checks
-        var originalBodyStream = context.Response.Body;
-        using var responseStream = new MemoryStream();
-        context.Response.Body = responseStream;
-
         try
         {
-            await _next(context);
+            // Check if this operation was already processed
+            var previousResult = await _idempotencyHandler.GetPreviousResultAsync(scopedKey, requestAborted);
 
-            // Read and store the response
-            responseStream.Position = 0;
-            var responseBody = await new StreamReader(responseStream).ReadToEndAsync();
-
-            var result = new IdempotencyResult
+            if (previousResult is not null)
             {
-                StatusCode = context.Response.StatusCode,
-                ResponseBody = responseBody,
-                RecordedAt = DateTime.UtcNow
-            };
+                _logger.LogInformation("Returning cached result: {Method} {Path}", request.Method, request.Path.Value);
 
-            await _idempotencyHandler.RecordResultAsync(idempotencyKey, result);
+                context.Response.StatusCode = previousResult.StatusCode;
+                if (previousResult.ContentType is not null)
+                {
+                    context.Response.ContentType = previousResult.ContentType;
+                }
 
-            // Write response to original stream
-            await originalBodyStream.WriteAsync(responseStream.ToArray());
+                await context.Response.WriteAsync(previousResult.ResponseBody, requestAborted);
+                return;
+            }
+
+            // Capture response for future idempotency checks
+            var originalBodyStream = context.Response.Body;
+            using var responseStream = new MemoryStream();
+            context.Response.Body = responseStream;
+
+            try
+            {
+                await _next(context);
+
+                // Server errors are transient by nature; keep them out of the cache so a retry can succeed
+                if (context.Response.StatusCode < StatusCodes.Status500InternalServerError)
+                {
+                    responseStream.Position = 0;
+                    var responseBody = await new StreamReader(responseStream).ReadToEndAsync(requestAborted);
+
+                    var result = new IdempotencyResult
+                    {
+                        StatusCode = context.Response.StatusCode,
+                        ResponseBody = responseBody,
+                        ContentType = context.Response.ContentType,
+                        RecordedAt = DateTime.UtcNow
+                    };
+
+                    // Not tied to requestAborted: the operation has already run, so its result must be stored
+                    await _idempotencyHandler.RecordResultAsync(scopedKey, result, CancellationToken.None);
+                }
+
+                // Write response to original stream
+                await originalBodyStream.WriteAsync(responseStream.ToArray(), requestAborted);
+            }
+            finally
+            {
+                context.Response.Body = originalBodyStream;
+            }
         }
         finally
         {
-            context.Response.Body = originalBodyStream;
+            // Always release, even if the client aborted, so a retry is not rejected as in flight forever
+            await _idempotencyHandler.ReleaseAsync(scopedKey, CancellationToken.None);
         }
+    }
+
+    /// <summary>
+    /// Scopes a client-supplied key to the method and path it was sent with, so the same key used on
+    /// another endpoint does not replay an unrelated response. The path length prefix keeps the
+    /// encoding unambiguous when the key itself contains separators.
+    /// </summary>
+    private static string BuildScopedKey(string method, string path, string idempotencyKey)
+    {
+        return $"{method}:{path.Length}:{path}:{idempotencyKey}";
     }
 
     private static bool IsMutationOperation(string method)

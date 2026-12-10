@@ -44,5 +44,10 @@
     <Compile Include="../../Infrastructure/Middleware/RateLimitingMiddleware.cs" Link="Infrastructure/Middleware/RateLimitingMiddleware.cs" />
   </ItemGroup>
 
+  <ItemGroup>
+    <!-- IdempotencyKeyHandler.cs is excluded from the main build (Compile Remove); compile it here so it can be tested. -->
+    <Compile Include="../../Infrastructure/Idempotency/IdempotencyKeyHandler.cs" Link="Infrastructure/Idempotency/IdempotencyKeyHandler.cs" />
+  </ItemGroup>
+
 
 </Project>
