@@ -813,6 +813,81 @@ public class Program
 }
 ```
 
+## ProjectionWorker
+
+`ProjectionWorker` (`Infrastructure/Workers/ProjectionWorker.cs`) is a background worker that runs a polling loop intended to keep read model projections up to date with the event stream. It is exposed through the `IProjectionWorker` interface, which combines `IHostedService` for lifecycle management with `IHealthContributor` for health reporting, and it extends `BackgroundService`.
+
+**Current state:** the polling loop is in place, but the per-cycle step (`ProcessProjectionsAsync`) is a placeholder that only logs at debug level and does not yet read events or update any projection. Until that step is implemented, running the worker has no effect on read models; `RebuildProjectionAsync` is the only path that actually updates projections.
+
+**Constructor parameters:**
+- `IEventStore eventStore` - Event store used to load an aggregate's events for rebuilds
+- `IProjectionService projectionService` - Service that applies events to projections
+- `ILogger<ProjectionWorker> logger` - Logger for diagnostics
+
+All three arguments must be non-null; otherwise the constructor throws `ArgumentNullException`.
+
+**Scheduling behavior:**
+The timing values are fixed constants and cannot be changed through the constructor or configuration:
+- Normal polling delay: 1 second between successful cycles
+- Paused polling delay: 1 second between checks while paused
+- Error backoff: 5 seconds after a cycle throws
+- Heartbeat staleness threshold: 30 seconds
+
+1. On startup, logs `Projection worker started`, marks the worker as running, and enters the loop
+2. Each loop iteration:
+   - Records a heartbeat timestamp
+   - Checks the pause flag. If paused, logs at debug level, waits 1 second, and starts the next iteration without processing
+   - Otherwise runs `ProcessProjectionsAsync`, marks the cycle successful (resets the consecutive error count), and waits 1 second
+   - If the cycle throws (anything other than cancellation), logs the error, increments the consecutive error count, and waits 5 seconds before retrying
+3. On cancellation (application shutdown), the loop exits, the running flag is cleared, and `Projection worker stopped` is logged
+
+**Pause and resume:**
+- `PauseAsync()` sets a pause flag; processing stops at the next loop iteration
+- `ResumeAsync()` clears the flag; processing resumes at the next iteration
+- `IsPaused` exposes the current state
+- Both methods complete synchronously and return `Task.CompletedTask`; the `CancellationToken` parameter is not used
+
+**Manual rebuild:**
+`RebuildProjectionAsync(string aggregateId, CancellationToken cancellationToken = default)` loads all events for one aggregate from the event store and passes them to `IProjectionService.RebuildProjectionAsync`. It throws `ArgumentNullException` or `ArgumentException` for a null or whitespace `aggregateId`. Any other failure during the rebuild is logged as an error and swallowed, so callers are not notified of the failure. It is not affected by the pause flag and does not change the loop's error count.
+
+**Health monitoring:**
+The worker reports a `projection-worker` component, evaluated by the shared `WorkerLiveness` rules:
+- **Unhealthy**: Loop is not running, or it is running but has never recorded a heartbeat, or the last heartbeat is older than 30 seconds
+- **Degraded**: Worker is paused, or one or more consecutive cycles have failed
+- **Healthy**: Loop is running, heartbeat is recent, not paused, and the last cycle succeeded
+
+Metrics reported: `running`, `paused`, `consecutive_errors`, and `heartbeat_age_ms` (-1 when no heartbeat has been recorded).
+
+**Registration:** `InfrastructureConfiguration` registers `ProjectionWorker` as a singleton, adds it as a hosted service, and registers the same instance as an `IHealthContributor`.
+
+Example usage:
+
+```csharp
+using DotNetCqrsEventSourcing.Infrastructure.Workers;
+
+public class ProjectionWorkerExample
+{
+    private readonly IProjectionWorker _projectionWorker;
+
+    public ProjectionWorkerExample(IProjectionWorker projectionWorker)
+    {
+        _projectionWorker = projectionWorker;
+    }
+
+    public async Task RebuildAndPauseAsync(string aggregateId)
+    {
+        // Pause the background loop while maintaining projections
+        await _projectionWorker.PauseAsync();
+
+        // Rebuild one aggregate's read model from its event history
+        await _projectionWorker.RebuildProjectionAsync(aggregateId);
+
+        // Resume normal background processing
+        await _projectionWorker.ResumeAsync();
+    }
+}
+```
+
 ## ProjectionService
 
 `ProjectionService` is the core service responsible for building and maintaining read models from domain events in the CQRS + Event Sourcing framework. It provides functionality to update projections incrementally as new events are published, rebuild individual projections from historical events, and rebuild all projections from scratch. The service maintains an in-memory cache of projections that can be queried and supports thread-safe operations through internal locking.
