@@ -6,7 +6,8 @@
     <RootNamespace>DotNetCqrsEventSourcing.Tests</RootNamespace>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <!-- Samples, tests and benchmarks are not public API; CS1591 is noise here. Doc generation is enabled only so IDE0005 runs on build. -->
-    <NoWarn>$(NoWarn);CS1591</NoWarn>
+    <!-- NU1510: Microsoft.AspNetCore.App (FrameworkReference, for RateLimitingMiddleware) makes some Microsoft.Extensions.* package references redundant. -->
+    <NoWarn>$(NoWarn);CS1591;NU1510</NoWarn>
   </PropertyGroup>
 
   <ItemGroup>
@@ -36,5 +37,12 @@
     <!-- WebhookDispatcher is excluded from the main build (Compile Remove); compile it here so it can be tested. -->
     <Compile Include="../../Infrastructure/Integration/WebhookDispatcher.cs" Link="Infrastructure/Integration/WebhookDispatcher.cs" />
   </ItemGroup>
+
+  <ItemGroup>
+    <!-- RateLimitingMiddleware is excluded from the main build (Middleware/**) and needs ASP.NET Core types (HttpContext, RequestDelegate). -->
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <Compile Include="../../Infrastructure/Middleware/RateLimitingMiddleware.cs" Link="Infrastructure/Middleware/RateLimitingMiddleware.cs" />
+  </ItemGroup>
+
 
 </Project>

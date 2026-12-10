@@ -7,6 +7,9 @@
 using System.Collections.Concurrent;
 using System.Net;
 using DotNetCqrsEventSourcing.Infrastructure.Utilities;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.Logging;
 
 namespace DotNetCqrsEventSourcing.Infrastructure.Middleware;
 
@@ -62,10 +65,16 @@ public class RateLimitingMiddleware
     {
         ArgumentNullException.ThrowIfNull(context);
 
+        if (!_options.Enabled)
+        {
+            await _next(context);
+            return;
+        }
+
         var clientIp = GetClientIpAddress(context);
         var bucket = _buckets.GetOrAdd(clientIp, _ => new TokenBucket(_options.TokensPerMinute, _options.TokensPerMinute));
 
-        _logger.LogInformation(ProcessingRateLimitCheckLog, clientIp);
+        _logger.LogDebug(ProcessingRateLimitCheckLog, clientIp);
 
         if (!bucket.AllowRequest())
         {
@@ -114,17 +123,55 @@ public class RateLimitingMiddleware
     }
 
     /// <summary>
-    /// Extracts the client's IP address, accounting for proxies (X-Forwarded-For header).
-    /// In production, place this service behind a trusted reverse proxy to prevent spoofing.
+    /// Extracts the client's IP address. The X-Forwarded-For header is read only when the socket peer
+    /// is listed in <see cref="RateLimitOptions.TrustedProxies"/>; otherwise the peer address is used,
+    /// so clients cannot choose their own rate-limit key. When trusted, the right-most hop that is not
+    /// a trusted proxy is used. Returns "unknown" when the peer address is missing.
     /// </summary>
-    private static string GetClientIpAddress(HttpContext context)
+    private string GetClientIpAddress(HttpContext context)
     {
-        if (context.Request.Headers.TryGetValue(XForwardedForHeader, out var forwardedFor))
+        if (context.Connection.RemoteIpAddress is not { } remoteAddress)
         {
-            return forwardedFor.ToString().Split(',')[0].Trim();
+            return UnknownIpAddress;
         }
 
-        return context.Connection.RemoteIpAddress?.ToString() ?? UnknownIpAddress;
+        var peer = Normalize(remoteAddress);
+        if (!IsTrustedProxy(peer) || !context.Request.Headers.TryGetValue(XForwardedForHeader, out var forwardedFor))
+        {
+            return peer.ToString();
+        }
+
+        var hops = forwardedFor.ToString().Split(',');
+        IPAddress? client = null;
+        for (var i = hops.Length - 1; i >= 0; i--)
+        {
+            if (!IPAddress.TryParse(hops[i].Trim(), out var hop))
+            {
+                return peer.ToString();
+            }
+
+            client = Normalize(hop);
+            if (!IsTrustedProxy(client))
+            {
+                break;
+            }
+        }
+
+        return client?.ToString() ?? peer.ToString();
+    }
+
+    private bool IsTrustedProxy(IPAddress address)
+    {
+        return _options.TrustedProxies?.Any(proxy => proxy is not null && Normalize(proxy).Equals(address)) == true;
+    }
+
+    /// <summary>
+    /// Maps an IPv4-mapped IPv6 address (e.g. ::ffff:10.0.0.1) to IPv4 so the same client or proxy
+    /// compares equal regardless of how the socket reports it.
+    /// </summary>
+    private static IPAddress Normalize(IPAddress address)
+    {
+        return address.IsIPv4MappedToIPv6 ? address.MapToIPv4() : address;
     }
 
     /// <summary>
@@ -132,8 +179,9 @@ public class RateLimitingMiddleware
     /// Allows burst traffic up to the bucket size, then enforces average rate.
     /// Each request consumes one token; requests fail if bucket empty.
     /// </summary>
-    private class TokenBucket
+    public class TokenBucket
     {
+        private readonly object _lock = new();
         private double _tokens;
         private readonly double _maxTokens;
         private readonly double _tokensPerSecond;
@@ -152,16 +200,19 @@ public class RateLimitingMiddleware
 
         public bool AllowRequest()
         {
-            RefillTokens();
-            LastAccessTime = DateTime.UtcNow;
-
-            if (_tokens >= TokensPerRequest)
+            lock (_lock)
             {
-                _tokens -= TokensPerRequest;
-                return true;
-            }
+                RefillTokens();
+                LastAccessTime = DateTime.UtcNow;
 
-            return false;
+                if (_tokens >= TokensPerRequest)
+                {
+                    _tokens -= TokensPerRequest;
+                    return true;
+                }
+
+                return false;
+            }
         }
 
         /// <summary>
@@ -182,6 +233,14 @@ public sealed class RateLimitOptions
 {
     public double TokensPerMinute { get; set; }
     public bool Enabled { get; set; }
+
+    /// <summary>
+    /// Addresses of reverse proxies allowed to supply the client address in X-Forwarded-For.
+    /// Only requests whose socket peer is in this list have the header read; all other requests are keyed
+    /// by the socket peer address. An empty list (the default) ignores the header entirely.
+    /// IPv4-mapped IPv6 addresses match their IPv4 form.
+    /// </summary>
+    public IList<IPAddress> TrustedProxies { get; set; } = new List<IPAddress>();
 
     public static RateLimitOptions Default() => new() { TokensPerMinute = 60, Enabled = true };
     public static RateLimitOptions Disabled() => new() { Enabled = false };
