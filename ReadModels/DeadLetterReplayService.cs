@@ -83,18 +83,18 @@ public sealed class DeadLetterReplayService
             return Result.Failure("ALREADY_REPROCESSED", $"Dead-letter entry '{entryId}' was already reprocessed.");
         }
 
-        var orderingResult = await CheckOrderingAsync(entry, cancellationToken);
-        if (!orderingResult.IsSuccess)
-        {
-            return orderingResult;
-        }
-
         var runner = _runners.FirstOrDefault(r => r.ProjectionName == entry.ProjectionName);
         if (runner is null)
         {
             return Result.Failure(
                 "PROJECTION_NOT_FOUND",
                 $"No registered projection runner named '{entry.ProjectionName}' is available to replay this entry.");
+        }
+
+        var orderingResult = await CheckOrderingAsync(entry, runner, cancellationToken);
+        if (!orderingResult.IsSuccess)
+        {
+            return orderingResult;
         }
 
         var runResult = await runner.RunAsync(entry.Event, cancellationToken);
@@ -166,49 +166,61 @@ public sealed class DeadLetterReplayService
     // -------------------------------------------------------------------------
 
     /// <summary>
-    /// Refuses replay when a later event for the same aggregate stream has already been
-    /// applied to the same projection - i.e. it is no longer dead-lettered (unresolved)
-    /// for that projection, meaning the projector consumed it successfully and moved past
-    /// the version this entry would restore.
+    /// Enforces per-stream ordering for an entry about to be replayed into <paramref name="runner"/>.
+    /// Refuses when an earlier version of the same aggregate is still unresolved for this projection
+    /// (applying this entry first would reorder the stream), or when a later version the projection
+    /// handles has already been applied (it is in the stream but no longer dead-lettered for this
+    /// projection, so replaying this entry would move the projection backward). Fails closed if the
+    /// stream cannot be read, since ordering then cannot be verified.
     /// </summary>
-    private async Task<Result> CheckOrderingAsync(DeadLetterEntry entry, CancellationToken cancellationToken)
+    private async Task<Result> CheckOrderingAsync(
+        DeadLetterEntry entry,
+        IReadModelProjectionRunner runner,
+        CancellationToken cancellationToken)
     {
-        var streamResult = await _eventStore.GetEventStreamAsync(entry.Event.AggregateId, cancellationToken);
-        if (!streamResult.IsSuccess)
-        {
-            return Result.Success();
-        }
+        var aggregateId = entry.Event.AggregateId;
+        var version = entry.Event.AggregateVersion;
 
-        var laterEvents = streamResult.Data!
-            .Where(e => e.AggregateVersion > entry.Event.AggregateVersion)
-            .ToList();
-
-        if (laterEvents.Count == 0)
-        {
-            return Result.Success();
-        }
-
-        var pendingForAggregate = await _deadLetterStore.GetByAggregateAsync(entry.Event.AggregateId, cancellationToken);
-        var stillPendingVersions = pendingForAggregate
+        var pendingForAggregate = await _deadLetterStore.GetByAggregateAsync(aggregateId, cancellationToken);
+        var pendingVersions = pendingForAggregate
             .Where(e => e.ProjectionName == entry.ProjectionName && e.Id != entry.Id)
             .Select(e => e.Event.AggregateVersion)
             .ToHashSet();
 
-        var alreadyApplied = laterEvents
-            .Where(e => !stillPendingVersions.Contains(e.AggregateVersion))
-            .Select(e => e.AggregateVersion)
-            .ToList();
-
-        if (alreadyApplied.Count == 0)
+        var earlierPending = pendingVersions.Where(v => v < version).OrderBy(v => v).ToList();
+        if (earlierPending.Count > 0)
         {
-            return Result.Success();
+            return Result.Failure(
+                "ORDERING_VIOLATION",
+                $"Cannot replay version {version} of aggregate '{aggregateId}' for projection " +
+                $"'{entry.ProjectionName}': earlier version(s) {string.Join(", ", earlierPending)} are still unresolved. " +
+                "Replay them first.");
         }
 
-        var versions = string.Join(", ", alreadyApplied);
+        var streamResult = await _eventStore.GetEventStreamAsync(aggregateId, cancellationToken);
+        if (!streamResult.IsSuccess)
+        {
+            return Result.Failure(
+                "ORDERING_CHECK_FAILED",
+                $"Cannot verify ordering for aggregate '{aggregateId}': {streamResult.ErrorMessage}");
+        }
 
-        return Result.Failure(
-            "ORDERING_VIOLATION",
-            $"Cannot replay version {entry.Event.AggregateVersion} of aggregate '{entry.Event.AggregateId}' " +
-            $"for projection '{entry.ProjectionName}': later version(s) {versions} were already applied.");
+        // Only events this projection consumes can have been applied to it; events it ignores are not a regression.
+        var alreadyApplied = streamResult.Data!
+            .Where(e => e.AggregateVersion > version && runner.CanHandle(e))
+            .Select(e => e.AggregateVersion)
+            .Where(v => !pendingVersions.Contains(v))
+            .OrderBy(v => v)
+            .ToList();
+
+        if (alreadyApplied.Count > 0)
+        {
+            return Result.Failure(
+                "ORDERING_VIOLATION",
+                $"Cannot replay version {version} of aggregate '{aggregateId}' for projection " +
+                $"'{entry.ProjectionName}': later version(s) {string.Join(", ", alreadyApplied)} were already applied.");
+        }
+
+        return Result.Success();
     }
 }

@@ -92,10 +92,11 @@ The service enforces **per-stream ordering**: an entry at aggregate version `V` 
 
 ### How It Works
 
-1. When `ReplayAsync` is called, `CheckOrderingAsync` fetches the full event stream for the entry's aggregate from `IEventStore`.
-2. It identifies all events with `AggregateVersion > entry.Event.AggregateVersion`.
-3. It queries the dead-letter store for any *unresolved* entries for the same aggregate and projection.
-4. If a later version exists in the event stream **and** is not present in the unresolved dead-letter set for that projection, it means the projection has already consumed that later event successfully. Replaying the earlier version would move the projection backward — the service refuses with `ORDERING_VIOLATION`.
+1. When `ReplayAsync` is called, `CheckOrderingAsync` first queries the dead-letter store for any *unresolved* entries for the same aggregate and projection.
+2. If an unresolved entry with a lower version exists, replaying this entry would reorder the stream — the service refuses with `ORDERING_VIOLATION`.
+3. Otherwise it fetches the full event stream for the aggregate from `IEventStore`. If the stream cannot be read, the service refuses with `ORDERING_CHECK_FAILED` rather than replaying unverified.
+4. It identifies events with `AggregateVersion > entry.Event.AggregateVersion` that the projection handles (`IReadModelProjectionRunner.CanHandle`). Events the projection ignores are not counted.
+5. If such a later version is **not** present in the unresolved dead-letter set for that projection, the projection has already consumed it successfully. Replaying the earlier version would move the projection backward — the service refuses with `ORDERING_VIOLATION`.
 
 ### Example Scenario
 
