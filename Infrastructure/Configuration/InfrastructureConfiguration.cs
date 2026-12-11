@@ -4,7 +4,9 @@
 // CTO & Software Architect
 // =============================================================================
 
+using System.Threading.Channels;
 using DotNetCqrsEventSourcing.Configuration;
+using DotNetCqrsEventSourcing.Domain.Events;
 using DotNetCqrsEventSourcing.Infrastructure.Caching;
 using DotNetCqrsEventSourcing.Infrastructure.Events;
 using DotNetCqrsEventSourcing.Infrastructure.Formatters;
@@ -107,7 +109,10 @@ public static class InfrastructureConfiguration
         services.AddStandardHttpClients();
         services.AddOptions<WebhookOptions>()
             .Bind(configuration.GetSection(WebhookOptions.SectionName));
-        services.AddScoped<IWebhookDispatcher, WebhookDispatcher>();
+        // Shared across scopes: the dispatcher is scoped, but the delivery worker drains one queue for all of them
+        services.AddSingleton(_ => Channel.CreateBounded<(WebhookRegistration, DomainEvent)>(WebhookDeliveryWorker.QueueCapacity));
+        services.AddScoped<WebhookDispatcher>();
+        services.AddScoped<IWebhookDispatcher>(sp => sp.GetRequiredService<WebhookDispatcher>());
         return services;
     }
 
@@ -118,14 +123,17 @@ public static class InfrastructureConfiguration
     {
         services.AddSingleton<ISnapshotWorker, SnapshotWorker>();
         services.AddSingleton<IProjectionWorker, ProjectionWorker>();
+        services.AddSingleton<WebhookDeliveryWorker>();
 
         // Register as hosted services so they start automatically
         services.AddHostedService(sp => sp.GetRequiredService<ISnapshotWorker>());
         services.AddHostedService(sp => sp.GetRequiredService<IProjectionWorker>());
+        services.AddHostedService(sp => sp.GetRequiredService<WebhookDeliveryWorker>());
 
         // Workers report their liveness through the same contributor interface as projections
         services.AddSingleton<IHealthContributor>(sp => sp.GetRequiredService<ISnapshotWorker>());
         services.AddSingleton<IHealthContributor>(sp => sp.GetRequiredService<IProjectionWorker>());
+        services.AddSingleton<IHealthContributor>(sp => sp.GetRequiredService<WebhookDeliveryWorker>());
 
         // Periodically logs the aggregated health snapshot as structured metrics
         services.AddHostedService<HealthReportWorker>();

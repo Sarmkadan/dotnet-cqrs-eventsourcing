@@ -39,6 +39,11 @@
   </ItemGroup>
 
   <ItemGroup>
+    <!-- WebhookDeliveryWorker is excluded from the main build (Workers/**); compile it here alongside WebhookDispatcher. -->
+    <Compile Include="../../Infrastructure/Workers/WebhookDeliveryWorker.cs" Link="Infrastructure/Workers/WebhookDeliveryWorker.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
     <!-- RateLimitingMiddleware is excluded from the main build (Middleware/**) and needs ASP.NET Core types (HttpContext, RequestDelegate). -->
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
     <Compile Include="../../Infrastructure/Middleware/RateLimitingMiddleware.cs" Link="Infrastructure/Middleware/RateLimitingMiddleware.cs" />

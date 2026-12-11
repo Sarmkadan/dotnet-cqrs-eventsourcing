@@ -5,6 +5,7 @@
 // =============================================================================
 
 using System.Text.Json;
+using System.Threading.Channels;
 using DotNetCqrsEventSourcing.Configuration;
 using DotNetCqrsEventSourcing.Domain.Events;
 using DotNetCqrsEventSourcing.Shared.Exceptions;
@@ -55,6 +56,7 @@ public class WebhookDispatcher : IWebhookDispatcher
     private readonly List<WebhookRegistration> _registrations = new();
     private readonly object _registrationsLock = new();
     private readonly byte[] _signingKey;
+    private readonly Channel<(WebhookRegistration, DomainEvent)> _deliveryQueue;
 
     private const int MaxRetries = 3;
     private const int TimeoutSeconds = 10;
@@ -65,18 +67,27 @@ public class WebhookDispatcher : IWebhookDispatcher
     /// <param name="httpClient">The HTTP client used to deliver webhook payloads.</param>
     /// <param name="logger">The logger used to record dispatch activity.</param>
     /// <param name="options">The options that supply the shared secret used to sign every delivery.</param>
+    /// <param name="deliveryQueue">
+    /// The queue drained by <see cref="DotNetCqrsEventSourcing.Infrastructure.Workers.WebhookDeliveryWorker"/>. Must be the same instance the worker reads from.
+    /// </param>
     /// <exception cref="ArgumentNullException">
-    /// Thrown when <paramref name="httpClient"/>, <paramref name="logger"/> or <paramref name="options"/> is <c>null</c>.
+    /// Thrown when <paramref name="httpClient"/>, <paramref name="logger"/>, <paramref name="options"/> or
+    /// <paramref name="deliveryQueue"/> is <c>null</c>.
     /// </exception>
     /// <exception cref="ConfigurationException">
     /// Thrown when <see cref="WebhookOptions.Secret"/> is <c>null</c>, empty or whitespace.
     /// No built-in default key is used.
     /// </exception>
-    public WebhookDispatcher(HttpClient httpClient, ILogger<WebhookDispatcher> logger, IOptions<WebhookOptions> options)
+    public WebhookDispatcher(
+        HttpClient httpClient,
+        ILogger<WebhookDispatcher> logger,
+        IOptions<WebhookOptions> options,
+        Channel<(WebhookRegistration, DomainEvent)> deliveryQueue)
     {
         _httpClient = httpClient ?? throw new ArgumentNullException(nameof(httpClient));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         ArgumentNullException.ThrowIfNull(options);
+        _deliveryQueue = deliveryQueue ?? throw new ArgumentNullException(nameof(deliveryQueue));
 
         var secret = options.Value.Secret;
         if (string.IsNullOrWhiteSpace(secret))
@@ -153,12 +164,13 @@ public class WebhookDispatcher : IWebhookDispatcher
     }
 
     /// <summary>
-    /// Dispatches an event to all active webhooks registered for its type.
-    /// Fire and forget - failures don't affect the caller.
+    /// Queues an event for delivery to all active webhooks registered for its type.
+    /// Only enqueues: delivery runs in <see cref="DotNetCqrsEventSourcing.Infrastructure.Workers.WebhookDeliveryWorker"/> and is not tied to the caller's token.
+    /// Waits for queue space when the queue is full, so <paramref name="cancellationToken"/> bounds that wait only.
     /// </summary>
     /// <param name="event">The domain event to dispatch.</param>
-    /// <param name="cancellationToken">A token to cancel the operation.</param>
-    /// <returns>A task that completes when the dispatch has been scheduled.</returns>
+    /// <param name="cancellationToken">A token that bounds the wait for queue space. It does not affect deliveries already queued.</param>
+    /// <returns>A task that completes when every matching delivery has been queued.</returns>
     public async Task DispatchAsync(DomainEvent @event, CancellationToken cancellationToken = default)
     {
         GuardClauses.NotNull(@event, nameof(@event));
@@ -183,14 +195,27 @@ public class WebhookDispatcher : IWebhookDispatcher
             registrationsSnapshot.Length
         );
 
-        // Dispatch to each webhook asynchronously (don't await)
-        _ = Task.Run(async () =>
+        foreach (var registration in registrationsSnapshot)
         {
-            foreach (var registration in registrationsSnapshot)
+            var item = (registration, @event);
+            if (_deliveryQueue.Writer.TryWrite(item))
             {
-                await DispatchToWebhookAsync(registration, @event, cancellationToken);
+                continue;
             }
-        }, cancellationToken);
+
+            try
+            {
+                await _deliveryQueue.Writer.WriteAsync(item, cancellationToken);
+            }
+            catch (ChannelClosedException)
+            {
+                _logger.LogWarning(
+                    "Webhook delivery queue is closed; event {EventType} was not queued",
+                    @event.GetType().Name
+                );
+                return;
+            }
+        }
     }
 
     /// <summary>
@@ -209,7 +234,7 @@ public class WebhookDispatcher : IWebhookDispatcher
     /// <summary>
     /// Dispatches an event to a single webhook with retry logic and signature.
     /// </summary>
-    private async Task DispatchToWebhookAsync(
+    internal async Task DispatchToWebhookAsync(
         WebhookRegistration registration,
         DomainEvent @event,
         CancellationToken cancellationToken)
@@ -226,7 +251,7 @@ public class WebhookDispatcher : IWebhookDispatcher
         var json = JsonSerializer.Serialize(payload);
         var timestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString(System.Globalization.CultureInfo.InvariantCulture);
         var signature = ComputeSignature(json, timestamp);
-        var idempotencyKey = @event.CorrelationId;
+        var idempotencyKey = @event.EventId;
 
         for (int attempt = 0; attempt < MaxRetries; attempt++)
         {
