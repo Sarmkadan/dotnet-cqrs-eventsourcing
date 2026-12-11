@@ -476,4 +476,274 @@ public class SnapshotCompressionServiceTests
         // Assert - data integrity maintained
         decompressResult.Data.Should().Be(originalData);
     }
+
+    /// <summary>
+    /// Verifies that a snapshot whose data is <see langword="null"/> is rejected with an EMPTY_DATA failure.
+    /// </summary>
+    [Fact]
+    public async Task CompressAsync_WithNullData_ReturnsEmptyDataFailure()
+    {
+        // Arrange
+        var snapshot = new AggregateSnapshot("agg-1", "TestAggregate", 1, "{}");
+        snapshot.AggregateData = null!;
+
+        // Act
+        var result = await _service.CompressAsync(snapshot);
+
+        // Assert
+        result.IsSuccess.Should().BeFalse();
+        result.ErrorCode.Should().Be("EMPTY_DATA");
+        result.ErrorMessage.Should().Contain("no data");
+    }
+
+    /// <summary>
+    /// Verifies that data made only of tabs, carriage returns, newlines or spaces is rejected with an EMPTY_DATA failure.
+    /// </summary>
+    [Theory]
+    [InlineData("\t")]
+    [InlineData("\r\n")]
+    [InlineData(" \n\t ")]
+    public async Task CompressAsync_WithWhitespaceVariants_ReturnsFailureResult(string data)
+    {
+        // Arrange
+        var snapshot = new AggregateSnapshot("agg-1", "TestAggregate", 1, data);
+
+        // Act
+        var result = await _service.CompressAsync(snapshot);
+
+        // Assert
+        result.IsSuccess.Should().BeFalse();
+        result.ErrorCode.Should().Be("EMPTY_DATA");
+    }
+
+    /// <summary>
+    /// Verifies that a very small payload, which gains nothing from GZip, still round-trips
+    /// and is tagged as compressed, since the service defines no minimum size threshold.
+    /// </summary>
+    [Fact]
+    public async Task RoundTrip_WithTinyPayload_ReturnsOriginalData()
+    {
+        // Arrange
+        const string originalData = "{}";
+        var snapshot = new AggregateSnapshot("agg-1", "TestAggregate", 1, originalData);
+
+        // Act
+        var compressResult = await _service.CompressAsync(snapshot);
+        compressResult.IsSuccess.Should().BeTrue();
+        var decompressResult = await _service.DecompressAsync(compressResult.Data!);
+
+        // Assert
+        compressResult.Data!.IsCompressed.Should().BeTrue();
+        decompressResult.IsSuccess.Should().BeTrue();
+        decompressResult.Data.Should().Be(originalData);
+    }
+
+    /// <summary>
+    /// Verifies that compressed output carries the <c>GZIP1:</c> format marker.
+    /// </summary>
+    [Fact]
+    public async Task CompressAsync_WithJsonData_TagsPayloadWithFormatMarker()
+    {
+        // Arrange
+        var snapshot = new AggregateSnapshot("agg-1", "TestAggregate", 1, "{\"Name\":\"Test\"}");
+
+        // Act
+        var result = await _service.CompressAsync(snapshot);
+
+        // Assert
+        result.IsSuccess.Should().BeTrue();
+        result.Data!.AggregateData.Should().StartWith("GZIP1:");
+    }
+
+    /// <summary>
+    /// Verifies that multibyte UTF-8 text (Cyrillic, emoji, CJK, surrogate pairs) survives a
+    /// compress/decompress round trip byte-for-byte, and that the uncompressed size is counted in bytes.
+    /// </summary>
+    [Fact]
+    public async Task RoundTripCompression_WithCyrillicAndEmojiPayload_ReturnsIdenticalBytes()
+    {
+        // Arrange
+        var items = Enumerable.Repeat("\"Кредит 🚀 депозит ✅\"", 200);
+        var originalData = "{\"Holder\":\"Олександр Бондаренко\",\"Note\":\"💰 日本語 🇺🇦\",\"Items\":["
+            + string.Join(",", items) + "]}";
+        var snapshot = new AggregateSnapshot("agg-utf8", "TestAggregate", 9, originalData);
+
+        // Act
+        var compressResult = await _service.CompressAsync(snapshot);
+        compressResult.IsSuccess.Should().BeTrue();
+        var compressedSnapshot = compressResult.Data!;
+        var decompressResult = await _service.DecompressAsync(compressedSnapshot);
+
+        // Assert
+        compressedSnapshot.UncompressedSize.Should().Be(Encoding.UTF8.GetByteCount(originalData));
+        compressedSnapshot.UncompressedSize.Should().NotBe(originalData.Length);
+        decompressResult.IsSuccess.Should().BeTrue();
+        Encoding.UTF8.GetBytes(decompressResult.Data!).Should().Equal(Encoding.UTF8.GetBytes(originalData));
+    }
+
+    /// <summary>
+    /// Verifies that a legacy payload stored as bare Base64 GZip (no format marker) still decompresses.
+    /// </summary>
+    [Fact]
+    public async Task DecompressAsync_WithLegacyUnmarkedGzipPayload_ReturnsOriginalData()
+    {
+        // Arrange
+        const string originalData = "{\"Name\":\"Legacy\",\"Value\":7}";
+        var legacyPayload = Convert.ToBase64String(Gzip(originalData));
+        var snapshot = new AggregateSnapshot("agg-legacy", "Test", 2, legacyPayload);
+        snapshot.MarkCompressed(legacyPayload.Length);
+
+        // Act
+        var result = await _service.DecompressAsync(snapshot);
+
+        // Assert
+        result.IsSuccess.Should().BeTrue();
+        result.Data.Should().Be(originalData);
+    }
+
+    /// <summary>
+    /// Verifies that a payload flagged as compressed that holds plain JSON is returned unchanged.
+    /// </summary>
+    [Fact]
+    public async Task DecompressAsync_WithPlainJsonFlaggedAsCompressed_ReturnsJsonUnchanged()
+    {
+        // Arrange
+        const string originalData = "{\"Name\":\"Test\"}";
+        var snapshot = new AggregateSnapshot("agg-1", "Test", 1, originalData);
+        snapshot.MarkCompressed(originalData.Length);
+
+        // Act
+        var result = await _service.DecompressAsync(snapshot);
+
+        // Assert
+        result.IsSuccess.Should().BeTrue();
+        result.Data.Should().Be(originalData);
+    }
+
+    /// <summary>
+    /// Verifies that a payload that is valid Base64 but not GZip, with or without the format marker,
+    /// yields a DECOMPRESSION_FAILED result rather than an exception.
+    /// </summary>
+    [Theory]
+    [InlineData("")]
+    [InlineData("GZIP1:")]
+    public async Task DecompressAsync_WithBase64OfNonGzipBytes_ReturnsDecompressionFailed(string prefix)
+    {
+        // Arrange
+        var payload = prefix + Convert.ToBase64String(Encoding.UTF8.GetBytes("plain text, not gzip"));
+        var snapshot = new AggregateSnapshot("agg-1", "Test", 1, payload);
+        snapshot.MarkCompressed(payload.Length);
+
+        // Act
+        var result = await _service.DecompressAsync(snapshot);
+
+        // Assert
+        result.IsSuccess.Should().BeFalse();
+        result.ErrorCode.Should().Be("DECOMPRESSION_FAILED");
+    }
+
+    /// <summary>
+    /// Verifies that uncompressed, non-JSON data is passed through unchanged, because the service
+    /// only inflates snapshots that are flagged as compressed.
+    /// </summary>
+    [Fact]
+    public async Task DecompressAsync_WithUncompressedNonJsonText_ReturnsDataUnchanged()
+    {
+        // Arrange
+        const string originalData = "not-json-at-all";
+        var snapshot = new AggregateSnapshot("agg-1", "Test", 1, originalData);
+
+        // Act
+        var result = await _service.DecompressAsync(snapshot);
+
+        // Assert
+        result.IsSuccess.Should().BeTrue();
+        result.Data.Should().Be(originalData);
+    }
+
+    /// <summary>
+    /// Verifies that a compressed payload truncated mid-stream yields a DECOMPRESSION_FAILED result
+    /// instead of silently returning partial data.
+    /// </summary>
+    [Fact]
+    public async Task DecompressAsync_WithTruncatedPayload_ReturnsDecompressionFailed()
+    {
+        // Arrange
+        var compressed = (await _service.CompressAsync(new AggregateSnapshot("agg-trunc", "Test", 3, CreateLargeJson())))
+            .Data!;
+        var encoded = compressed.AggregateData["GZIP1:".Length..];
+        var truncatedPayload = "GZIP1:" + encoded[..(encoded.Length / 2 / 4 * 4)];
+        var snapshot = new AggregateSnapshot("agg-trunc", "Test", 3, truncatedPayload);
+        snapshot.MarkCompressed(truncatedPayload.Length);
+
+        // Act
+        var result = await _service.DecompressAsync(snapshot);
+
+        // Assert
+        result.IsSuccess.Should().BeFalse();
+        result.ErrorCode.Should().Be("DECOMPRESSION_FAILED");
+    }
+
+    /// <summary>
+    /// Verifies that a compressed payload whose GZip trailer (CRC-32 and size) has been altered yields a
+    /// DECOMPRESSION_FAILED result, even though the deflate data itself is intact.
+    /// </summary>
+    [Fact]
+    public async Task DecompressAsync_WithCorruptedGzipTrailer_ReturnsDecompressionFailed()
+    {
+        // Arrange
+        var compressed = (await _service.CompressAsync(new AggregateSnapshot("agg-trailer", "Test", 3, CreateLargeJson())))
+            .Data!;
+        var raw = Convert.FromBase64String(compressed.AggregateData["GZIP1:".Length..]);
+        raw[^8] ^= 0xFF; // first byte of the CRC-32 in the trailer
+        var alteredPayload = "GZIP1:" + Convert.ToBase64String(raw);
+        var snapshot = new AggregateSnapshot("agg-trailer", "Test", 3, alteredPayload);
+        snapshot.MarkCompressed(alteredPayload.Length);
+
+        // Act
+        var result = await _service.DecompressAsync(snapshot);
+
+        // Assert
+        result.IsSuccess.Should().BeFalse();
+        result.ErrorCode.Should().Be("DECOMPRESSION_FAILED");
+    }
+
+    /// <summary>
+    /// Verifies that a compressed payload with one byte altered in the middle of the stream does not
+    /// decompress to silently different data; it yields a DECOMPRESSION_FAILED result.
+    /// </summary>
+    [Fact]
+    public async Task DecompressAsync_WithAlteredCompressedByte_ReturnsDecompressionFailed()
+    {
+        // Arrange
+        var compressed = (await _service.CompressAsync(new AggregateSnapshot("agg-flip", "Test", 3, CreateLargeJson())))
+            .Data!;
+        var raw = Convert.FromBase64String(compressed.AggregateData["GZIP1:".Length..]);
+        raw[raw.Length / 2] ^= 0xFF;
+        var alteredPayload = "GZIP1:" + Convert.ToBase64String(raw);
+        var snapshot = new AggregateSnapshot("agg-flip", "Test", 3, alteredPayload);
+        snapshot.MarkCompressed(alteredPayload.Length);
+
+        // Act
+        var result = await _service.DecompressAsync(snapshot);
+
+        // Assert
+        result.IsSuccess.Should().BeFalse();
+        result.ErrorCode.Should().Be("DECOMPRESSION_FAILED");
+    }
+
+    private static string CreateLargeJson() =>
+        "{\"Items\":[" + string.Join(",", Enumerable.Range(1, 2000)
+            .Select(i => $"{{\"Id\":{i},\"Code\":\"{i * 7919 % 10007:X}\"}}")) + "]}";
+
+    private static byte[] Gzip(string text)
+    {
+        using var output = new MemoryStream();
+        using (var gzip = new GZipStream(output, CompressionLevel.Optimal))
+        {
+            gzip.Write(Encoding.UTF8.GetBytes(text));
+        }
+
+        return output.ToArray();
+    }
 }

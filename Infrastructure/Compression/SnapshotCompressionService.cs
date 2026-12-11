@@ -4,6 +4,7 @@
 // CTO & Software Architect
 // =============================================================================
 
+using System.Buffers.Binary;
 using System.IO.Compression;
 using System.Text;
 using System.Text.Json;
@@ -55,6 +56,11 @@ public sealed class SnapshotCompressionService : ISnapshotCompressionService
     /// Base64 alphabet, so marked payloads can never be mistaken for legacy unmarked ones.
     /// </summary>
     private const string CompressedPayloadPrefix = "GZIP1:";
+
+    /// <summary>Size of the GZip trailer: CRC-32 followed by the uncompressed size, both little-endian.</summary>
+    private const int GzipTrailerLength = 8;
+
+    private static readonly uint[] Crc32Table = BuildCrc32Table();
 
     private readonly ILogger<SnapshotCompressionService> _logger;
     private long _totalOriginalBytes;
@@ -197,7 +203,67 @@ public sealed class SnapshotCompressionService : ISnapshotCompressionService
             await gzip.CopyToAsync(output, cancellationToken);
         }
 
-        return Encoding.UTF8.GetString(output.ToArray());
+        var inflated = output.ToArray();
+        VerifyGzipTrailer(compressedBytes, inflated);
+
+        return Encoding.UTF8.GetString(inflated);
+    }
+
+    /// <summary>
+    /// Checks the GZip trailer against the inflated bytes. <see cref="GZipStream"/> ends silently when its
+    /// input is cut short, so a truncated payload would otherwise decode to partial data.
+    /// </summary>
+    /// <param name="compressed">The GZip bytes that were inflated.</param>
+    /// <param name="inflated">The bytes produced by inflating <paramref name="compressed"/>.</param>
+    /// <exception cref="InvalidDataException">Thrown when the trailer is missing or does not match the inflated bytes.</exception>
+    private static void VerifyGzipTrailer(byte[] compressed, byte[] inflated)
+    {
+        if (compressed.Length < GzipTrailerLength)
+        {
+            throw new InvalidDataException("GZip stream is truncated: trailer is missing.");
+        }
+
+        var trailer = compressed.AsSpan(compressed.Length - GzipTrailerLength);
+        var expectedCrc = BinaryPrimitives.ReadUInt32LittleEndian(trailer);
+        var expectedSize = BinaryPrimitives.ReadUInt32LittleEndian(trailer[4..]);
+
+        if (expectedSize != (uint)inflated.Length || expectedCrc != ComputeCrc32(inflated))
+        {
+            throw new InvalidDataException("GZip trailer does not match the decompressed data.");
+        }
+    }
+
+    private static uint[] BuildCrc32Table()
+    {
+        var table = new uint[256];
+        for (var n = 0; n < table.Length; n++)
+        {
+            var c = (uint)n;
+            for (var k = 0; k < 8; k++)
+            {
+                c = (c & 1) != 0 ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+            }
+
+            table[n] = c;
+        }
+
+        return table;
+    }
+
+    /// <summary>
+    /// Computes the IEEE CRC-32 used by the GZip format.
+    /// </summary>
+    /// <param name="data">The bytes to checksum.</param>
+    /// <returns>The CRC-32 of <paramref name="data"/>.</returns>
+    private static uint ComputeCrc32(ReadOnlySpan<byte> data)
+    {
+        var crc = 0xFFFFFFFFu;
+        foreach (var b in data)
+        {
+            crc = Crc32Table[(crc ^ b) & 0xFF] ^ (crc >> 8);
+        }
+
+        return ~crc;
     }
 
     /// <summary>
