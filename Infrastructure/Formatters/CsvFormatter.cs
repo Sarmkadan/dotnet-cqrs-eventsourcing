@@ -96,6 +96,7 @@ public class CsvFormatter : ICsvFormatter
         {
             Delimiter = source.Delimiter,
             DateFormat = source.DateFormat,
+            NeutralizeFormulaInjection = source.NeutralizeFormulaInjection,
             IncludeHeaders = false
         };
 
@@ -135,11 +136,19 @@ public class CsvFormatter : ICsvFormatter
     private static string FormatValue(object? value, CsvFormatOptions options) => value switch
     {
         null => string.Empty,
+        string text when options.NeutralizeFormulaInjection && IsFormulaTrigger(text) => "'" + text,
         DateTime dateTime => dateTime.ToString(options.DateFormat, CultureInfo.InvariantCulture),
         DateTimeOffset dateTimeOffset => dateTimeOffset.ToString(options.DateFormat, CultureInfo.InvariantCulture),
         IFormattable formattable => formattable.ToString(null, CultureInfo.InvariantCulture),
         _ => value.ToString() ?? string.Empty
     };
+
+    /// <summary>
+    /// Determines whether a string starts with a character that spreadsheet applications
+    /// may interpret as the start of a formula ('=', '+', '-', '@').
+    /// </summary>
+    private static bool IsFormulaTrigger(string text) =>
+        text.Length > 0 && text[0] is '=' or '+' or '-' or '@';
 
     /// <summary>
     /// Extracts property value from an object.
@@ -215,6 +224,13 @@ public sealed class CsvFormatOptions
     /// The format string applied to date values.
     /// </summary>
     public string DateFormat { get; set; } = "yyyy-MM-dd HH:mm:ss";
+
+    /// <summary>
+    /// When true, string values beginning with '=', '+', '-' or '@' are prefixed with a single
+    /// quote so spreadsheet applications display them as text instead of evaluating them as formulas.
+    /// Only string values are affected; numeric and date values are never prefixed.
+    /// </summary>
+    public bool NeutralizeFormulaInjection { get; set; } = true;
 
     /// <summary>
     /// Creates a new instance with default formatting options.
