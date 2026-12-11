@@ -5,6 +5,7 @@
 // =============================================================================
 
 using System.Collections.Concurrent;
+using System.Globalization;
 using System.Net;
 using DotNetCqrsEventSourcing.Infrastructure.Utilities;
 using Microsoft.AspNetCore.Builder;
@@ -32,7 +33,8 @@ public class RateLimitingMiddleware
     private static readonly TimeSpan CleanupInterval = TimeSpan.FromMinutes(5);
     private const string InitializationLogMessage = "Rate limiting middleware initialized with {TokensPerMinute} tokens per minute";
     private const string RetryAfterHeaderName = "Retry-After";
-    private const string RetryAfterHeaderValue = "60";
+    private const string RateLimitLimitHeaderName = "RateLimit-Limit";
+    private const string RateLimitRemainingHeaderName = "RateLimit-Remaining";
     private const string RateLimitExceededMessage = "Rate limit exceeded. Try again later.";
     private static readonly TimeSpan BucketExpiration = TimeSpan.FromHours(1);
     private const string CleanupLogMessage = "Cleaned up {Count} expired rate limit buckets";
@@ -76,11 +78,15 @@ public class RateLimitingMiddleware
 
         _logger.LogDebug(ProcessingRateLimitCheckLog, clientIp);
 
-        if (!bucket.AllowRequest())
+        var decision = bucket.AllowRequest();
+        context.Response.Headers[RateLimitLimitHeaderName] = decision.Limit.ToString(CultureInfo.InvariantCulture);
+        context.Response.Headers[RateLimitRemainingHeaderName] = decision.Remaining.ToString(CultureInfo.InvariantCulture);
+
+        if (!decision.Allowed)
         {
             _logger.LogWarning(RateLimitExceededWarningLog, clientIp);
             context.Response.StatusCode = RateLimitExceededStatusCode;
-            context.Response.Headers[RetryAfterHeaderName] = RetryAfterHeaderValue;
+            context.Response.Headers[RetryAfterHeaderName] = decision.RetryAfterSeconds.ToString(CultureInfo.InvariantCulture);
             await context.Response.WriteAsJsonAsync(new { error = RateLimitExceededMessage });
             return;
         }
@@ -198,20 +204,36 @@ public class RateLimitingMiddleware
             LastAccessTime = DateTime.UtcNow;
         }
 
-        public bool AllowRequest()
+        /// <summary>
+        /// Describes the outcome of <see cref="AllowRequest"/>.
+        /// </summary>
+        /// <param name="Allowed"><c>true</c> when a token was consumed for the request.</param>
+        /// <param name="Limit">Bucket capacity in whole tokens, reported as RateLimit-Limit.</param>
+        /// <param name="Remaining">Whole tokens left after this decision, reported as RateLimit-Remaining.</param>
+        /// <param name="RetryAfterSeconds">Whole seconds, rounded up and at least 1, until one token is available. Zero when the request is allowed.</param>
+        public readonly record struct RateLimitDecision(bool Allowed, int Limit, int Remaining, int RetryAfterSeconds);
+
+        /// <summary>
+        /// Refills the bucket, then consumes one token if one is available.
+        /// </summary>
+        /// <returns>The allow/deny decision together with the bucket's limit, remaining tokens and retry delay.</returns>
+        public RateLimitDecision AllowRequest()
         {
             lock (_lock)
             {
                 RefillTokens();
                 LastAccessTime = DateTime.UtcNow;
 
+                var limit = (int)Math.Floor(_maxTokens);
                 if (_tokens >= TokensPerRequest)
                 {
                     _tokens -= TokensPerRequest;
-                    return true;
+                    return new RateLimitDecision(true, limit, (int)Math.Floor(_tokens), 0);
                 }
 
-                return false;
+                var secondsUntilToken = Math.Max(1.0, Math.Ceiling((TokensPerRequest - _tokens) / _tokensPerSecond));
+                var retryAfterSeconds = (int)Math.Min(secondsUntilToken, int.MaxValue);
+                return new RateLimitDecision(false, limit, 0, retryAfterSeconds);
             }
         }
 
