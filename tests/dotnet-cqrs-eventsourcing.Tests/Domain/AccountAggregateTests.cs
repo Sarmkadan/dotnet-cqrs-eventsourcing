@@ -239,4 +239,126 @@ public sealed class AccountAggregateTests
         account.ClearUncommittedEvents();
         account.GetUncommittedEvents().Should().BeEmpty();
     }
+
+    [Fact]
+    public void ReplayEvents_CommandSequence_ReproducesBalanceStatusAndVersion()
+    {
+        var original = new Account();
+        original.CreateAccount("ACC-EUR", "Maria Garcia", "EUR", 100m);
+        original.Deposit(50m, "DEP-1");
+        original.Deposit(25m, "DEP-2");
+        original.Deposit(10m, "DEP-3");
+        original.Withdraw(30m, "WD-1");
+        original.CloseAccount("Customer request");
+
+        var events = original.GetUncommittedEvents().ToList();
+
+        var replayed = new Account(original.Id).ReplayEvents(events);
+
+        replayed.Balance.Should().Be(original.Balance);
+        replayed.Balance.CurrentAmount.Amount.Should().Be(155m);
+        replayed.Balance.CurrentAmount.Currency.Should().Be("EUR");
+        replayed.Status.Should().Be(original.Status);
+        replayed.Status.Should().Be(AggregateStatus.Closed);
+        replayed.Version.Should().Be(original.Version);
+        replayed.Version.Should().Be(6);
+        replayed.CloseDate.Should().Be(original.CloseDate);
+        replayed.Transactions.Should().HaveCount(original.Transactions.Count);
+        replayed.GetUncommittedEvents().Should().BeEmpty();
+    }
+
+    [Fact]
+    public void Withdraw_ExactAvailableBalance_SucceedsAndLeavesZero()
+    {
+        var account = CreateFreshAccount(initialBalance: 100.00m);
+
+        account.Withdraw(100.00m, "REF-ALL");
+
+        account.Balance.CurrentAmount.Amount.Should().Be(0m);
+        account.Balance.AvailableAmount.Amount.Should().Be(0m);
+    }
+
+    [Fact]
+    public void Withdraw_OneCentAboveAvailableBalance_ThrowsInsufficientFundsAndRaisesNoEvent()
+    {
+        var account = CreateFreshAccount(initialBalance: 100.00m);
+
+        var act = () => account.Withdraw(100.01m, "REF-OVER");
+
+        act.Should().Throw<DomainException>()
+            .And.Code.Should().Be("INSUFFICIENT_FUNDS");
+        account.Balance.CurrentAmount.Amount.Should().Be(100m);
+        account.GetUncommittedEvents().Should().BeEmpty();
+    }
+
+    [Fact]
+    public void Withdraw_ClosedAccount_ThrowsInvalidAccountStatus()
+    {
+        var account = CreateFreshAccount(initialBalance: 100m);
+        account.CloseAccount("Test closure");
+        account.ClearUncommittedEvents();
+
+        var act = () => account.Withdraw(10m, "REF-X");
+
+        act.Should().Throw<DomainException>()
+            .And.Code.Should().Be("INVALID_ACCOUNT_STATUS");
+    }
+
+    [Fact]
+    public void CreateAccount_EurCurrency_SetsBalanceCurrencyToEur()
+    {
+        var account = new Account();
+
+        account.CreateAccount("ACC-EUR", "Maria Garcia", "EUR", 100m);
+
+        account.Balance.Currency.Should().Be("EUR");
+        account.Balance.AvailableAmount.Currency.Should().Be("EUR");
+    }
+
+    [Fact]
+    public void ReplayEvents_AccountCreatedInEur_RestoresEurNotDefaultUsd()
+    {
+        var accountId = Guid.NewGuid().ToString();
+        var created = new AccountCreatedEvent(accountId, "ACC-EUR", "Maria Garcia", "EUR", 100m)
+        {
+            AggregateVersion = 1
+        };
+
+        var account = new Account(accountId).ReplayEvents(new[] { created });
+
+        account.Balance.Currency.Should().Be("EUR");
+        account.Balance.AvailableAmount.Currency.Should().Be("EUR");
+        account.Balance.CurrentAmount.Amount.Should().Be(100m);
+
+        account.Deposit(5m, "DEP-EUR");
+
+        account.Balance.CurrentAmount.Currency.Should().Be("EUR");
+        account.Balance.CurrentAmount.Amount.Should().Be(105m);
+    }
+
+    [Fact]
+    public void Version_IncrementsByExactlyOnePerRaisedEvent()
+    {
+        var account = new Account();
+        var commands = new List<Action>
+        {
+            () => account.CreateAccount("ACC-V", "Version Test", "USD", 10m),
+            () => account.Deposit(5m, "DEP-1"),
+            () => account.Deposit(5m, "DEP-2"),
+            () => account.Withdraw(3m, "WD-1"),
+            () => account.CloseAccount("Done")
+        };
+
+        long expectedVersion = 0;
+        foreach (var command in commands)
+        {
+            command();
+            expectedVersion++;
+            account.Version.Should().Be(expectedVersion);
+        }
+
+        var events = account.GetUncommittedEvents();
+        events.Should().HaveCount(commands.Count);
+        events.Select(e => e.AggregateVersion).Should().Equal(1L, 2L, 3L, 4L, 5L);
+    }
 }
