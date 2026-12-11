@@ -111,6 +111,7 @@ public class SnapshotService : ISnapshotService
                     var aggregateData = AggregateSnapshot.TryUnwrapCurrentSchema(snapshot.WrappedData);
                     if (aggregateData == null)
                     {
+                        _snapshots.Remove(aggregateId);
                         _logger.LogWarning("Snapshot schema version mismatch for aggregate {AggregateId}. Discarding snapshot.", aggregateId);
                         return Task.FromResult(Result<(string, long)>.Failure(SnapshotSchemaMismatchCode, string.Format(SnapshotSchemaMismatchMessage, aggregateId)));
                     }

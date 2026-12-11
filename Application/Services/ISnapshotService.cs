@@ -54,15 +54,40 @@ public sealed class AggregateSnapshot
     /// stale ones written before an aggregate shape change, without ever throwing on load.
     /// </summary>
     /// <param name="SchemaVersion">Schema version the envelope was written with.</param>
+    /// <param name="ShapeFingerprint">Fingerprint of the aggregate shape the state was serialized from; see <see cref="CurrentShapeFingerprint"/>.</param>
     /// <param name="AggregateJson">Serialized (JSON) aggregate state.</param>
-    private sealed record SnapshotEnvelope(int SchemaVersion, string AggregateJson)
+    private sealed record SnapshotEnvelope(int SchemaVersion, string ShapeFingerprint, string AggregateJson)
     {
         /// <summary>
         /// Parameterless constructor required for deserializing legacy/malformed payloads
         /// (e.g. pre-versioning snapshots that are plain aggregate JSON, not an envelope)
         /// without throwing; missing/unknown fields simply keep their default values.
         /// </summary>
-        public SnapshotEnvelope() : this(0, string.Empty) { }
+        public SnapshotEnvelope() : this(0, string.Empty, string.Empty) { }
+    }
+
+    /// <summary>
+    /// Fingerprint of the public instance property set of <see cref="Account"/>, the aggregate that
+    /// snapshots are restored into. It is derived from the type rather than maintained by hand, so a
+    /// change to the aggregate's shape is detected even when <see cref="CurrentSchemaVersion"/> was not bumped.
+    /// </summary>
+    private static readonly string CurrentShapeFingerprint = ComputeShapeFingerprint(typeof(Account));
+
+    /// <summary>
+    /// Computes a stable hexadecimal SHA-256 fingerprint of a type's public instance property names and types.
+    /// </summary>
+    /// <param name="aggregateType">The aggregate type to fingerprint.</param>
+    /// <returns>An upper-case hexadecimal digest that is identical for types with the same public property set.</returns>
+    private static string ComputeShapeFingerprint(Type aggregateType)
+    {
+        var shape = string.Join(
+            ';',
+            aggregateType
+                .GetProperties(System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public)
+                .Select(property => $"{property.Name}:{property.PropertyType}")
+                .OrderBy(entry => entry, StringComparer.Ordinal));
+
+        return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(shape)));
     }
 
     /// <summary>
@@ -73,16 +98,17 @@ public sealed class AggregateSnapshot
     internal static string WrapForStorage(string aggregateJson)
     {
         ArgumentException.ThrowIfNullOrEmpty(aggregateJson);
-        return System.Text.Json.JsonSerializer.Serialize(new SnapshotEnvelope(CurrentSchemaVersion, aggregateJson));
+        return System.Text.Json.JsonSerializer.Serialize(
+            new SnapshotEnvelope(CurrentSchemaVersion, CurrentShapeFingerprint, aggregateJson));
     }
 
     /// <summary>
     /// Attempts to unwrap a stored envelope, returning the embedded aggregate JSON only
-    /// when the envelope parses cleanly and its schema version matches
-    /// <see cref="CurrentSchemaVersion"/>. Any other outcome (malformed JSON, a legacy
-    /// payload that is plain aggregate data rather than an envelope, or a version stamped
-    /// by an older/newer aggregate shape) yields <see langword="null"/> so the caller can
-    /// discard the snapshot and rehydrate from the event stream instead of failing.
+    /// when the envelope parses cleanly, its schema version matches <see cref="CurrentSchemaVersion"/>,
+    /// and its shape fingerprint matches the current <see cref="Account"/> shape. Any other outcome
+    /// (malformed JSON, a legacy payload that is plain aggregate data or an envelope without a fingerprint,
+    /// or a schema version or shape stamped by an older/newer aggregate) yields <see langword="null"/>
+    /// so the caller can discard the snapshot and rehydrate from the event stream instead of failing.
     /// </summary>
     /// <param name="storedData">Raw data persisted via <see cref="ISnapshotService.CreateSnapshotAsync(string, long, string, CancellationToken)"/>.</param>
     /// <exception cref="ArgumentException">Thrown when <paramref name="storedData"/> is <see langword="null"/> or empty.</exception>
@@ -100,8 +126,9 @@ public sealed class AggregateSnapshot
             return null;
         }
 
-        return envelope is { SchemaVersion: CurrentSchemaVersion, AggregateJson.Length: > 0 }
-            ? envelope.AggregateJson
+        return envelope is { SchemaVersion: CurrentSchemaVersion, AggregateJson.Length: > 0 } current
+            && current.ShapeFingerprint == CurrentShapeFingerprint
+            ? current.AggregateJson
             : null;
     }
 }
